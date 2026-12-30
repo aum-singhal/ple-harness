@@ -28,6 +28,11 @@ on:
         type: boolean
         required: false
         default: false
+      model_api_override:
+        description: "Optional model_api override for CI temp copy only (e.g. gemini/<model-id>; leaves submission.yaml untouched)"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -87,13 +92,46 @@ jobs:
           echo "Configured env keys (values hidden):"
           cut -d= -f1 "$ENV_FILE"
 
+      - name: Prepare entry directory
+        env:
+          MODEL_API_OVERRIDE: ${{ inputs.model_api_override }}
+        run: |
+          rm -rf "$RUNNER_TEMP/entry"
+          OVERRIDE="$(printf '%s' "${MODEL_API_OVERRIDE:-}" | xargs)"
+          if [ -n "$OVERRIDE" ]; then
+            cp -a "$GITHUB_WORKSPACE" "$RUNNER_TEMP/entry"
+            rm -rf "$RUNNER_TEMP/entry/.git"
+            OVERRIDE="$OVERRIDE" uv run --directory /tmp/ple python - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          override = os.environ["OVERRIDE"]
+          path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "entry" / "submission.yaml"
+          text = path.read_text(encoding="utf-8")
+          new_text, count = re.subn(
+              r"(?m)^model_api:\s*.*$",
+              lambda _: f"model_api: {override}",
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit(f"Expected exactly 1 model_api line in submission.yaml, found {count}")
+          path.write_text(new_text, encoding="utf-8")
+          print(f"Applied temporary model_api override: {override}")
+          PY
+            echo "ENTRY_DIR=$RUNNER_TEMP/entry" >> "$GITHUB_ENV"
+          else
+            echo "ENTRY_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          fi
+
       - name: Run kit check
         run: |
-          uv run --directory /tmp/ple python -m kit check "$GITHUB_WORKSPACE" --env-file "$RUNNER_TEMP/ple.env"
+          uv run --directory /tmp/ple python -m kit check "$ENTRY_DIR" --env-file "$RUNNER_TEMP/ple.env"
 
-      - name: Clean up runtime env file
+      - name: Clean up runtime env file and temp entry
         if: always()
-        run: rm -f "$RUNNER_TEMP/ple.env"
+        run: rm -rf "$RUNNER_TEMP/ple.env" "$RUNNER_TEMP/entry"
 
   prepare-matrix:
     name: Prepare Task Batches
@@ -212,6 +250,39 @@ jobs:
           echo "Configured env keys (values hidden):"
           cut -d= -f1 "$ENV_FILE"
 
+      - name: Prepare entry directory
+        env:
+          MODEL_API_OVERRIDE: ${{ inputs.model_api_override }}
+        run: |
+          rm -rf "$RUNNER_TEMP/entry"
+          OVERRIDE="$(printf '%s' "${MODEL_API_OVERRIDE:-}" | xargs)"
+          if [ -n "$OVERRIDE" ]; then
+            cp -a "$GITHUB_WORKSPACE" "$RUNNER_TEMP/entry"
+            rm -rf "$RUNNER_TEMP/entry/.git"
+            OVERRIDE="$OVERRIDE" uv run --directory /tmp/ple python - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          override = os.environ["OVERRIDE"]
+          path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "entry" / "submission.yaml"
+          text = path.read_text(encoding="utf-8")
+          new_text, count = re.subn(
+              r"(?m)^model_api:\s*.*$",
+              lambda _: f"model_api: {override}",
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit(f"Expected exactly 1 model_api line in submission.yaml, found {count}")
+          path.write_text(new_text, encoding="utf-8")
+          print(f"Applied temporary model_api override: {override}")
+          PY
+            echo "ENTRY_DIR=$RUNNER_TEMP/entry" >> "$GITHUB_ENV"
+          else
+            echo "ENTRY_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          fi
+
       - name: Run eval/run.py for batch
         env:
           BATCH_TASKS: ${{ matrix.tasks }}
@@ -219,7 +290,7 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/run-out"
           mkdir -p "$RUNNER_TEMP/run-out"
-          uv run --directory /tmp/ple python eval/run.py "$GITHUB_WORKSPACE" \
+          uv run --directory /tmp/ple python eval/run.py "$ENTRY_DIR" \
             --tasks "$BATCH_TASKS" \
             --trials "$TRIALS" \
             --out "$RUNNER_TEMP/run-out" \
@@ -239,9 +310,9 @@ jobs:
             ${{ runner.temp }}/run-out/export.json
             ${{ runner.temp }}/run-out/results.json
 
-      - name: Clean up runtime env file
+      - name: Clean up runtime env file and temp entry
         if: always()
-        run: rm -f "$RUNNER_TEMP/ple.env"
+        run: rm -rf "$RUNNER_TEMP/ple.env" "$RUNNER_TEMP/entry"
 
   merge-and-check:
     name: Merge & Validate Artifacts
@@ -426,12 +497,45 @@ jobs:
           echo "Configured env keys (values hidden):"
           cut -d= -f1 "$ENV_FILE"
 
+      - name: Prepare entry directory
+        env:
+          MODEL_API_OVERRIDE: ${{ inputs.model_api_override }}
+        run: |
+          rm -rf "$RUNNER_TEMP/entry"
+          OVERRIDE="$(printf '%s' "${MODEL_API_OVERRIDE:-}" | xargs)"
+          if [ -n "$OVERRIDE" ]; then
+            cp -a "$GITHUB_WORKSPACE" "$RUNNER_TEMP/entry"
+            rm -rf "$RUNNER_TEMP/entry/.git"
+            OVERRIDE="$OVERRIDE" uv run --directory /tmp/ple python - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          override = os.environ["OVERRIDE"]
+          path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "entry" / "submission.yaml"
+          text = path.read_text(encoding="utf-8")
+          new_text, count = re.subn(
+              r"(?m)^model_api:\s*.*$",
+              lambda _: f"model_api: {override}",
+              text,
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit(f"Expected exactly 1 model_api line in submission.yaml, found {count}")
+          path.write_text(new_text, encoding="utf-8")
+          print(f"Applied temporary model_api override: {override}")
+          PY
+            echo "ENTRY_DIR=$RUNNER_TEMP/entry" >> "$GITHUB_ENV"
+          else
+            echo "ENTRY_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          fi
+
       - name: Regrade artifacts/
         env:
           INPUT_TASKS: ${{ inputs.tasks }}
           TRIALS: ${{ inputs.trials }}
         run: |
-          ARGS=(--artifacts "$GITHUB_WORKSPACE" --env-file "$RUNNER_TEMP/ple.env" --trials "$TRIALS" --out "$RUNNER_TEMP/regrade-out")
+          ARGS=(--artifacts "$ENTRY_DIR" --env-file "$RUNNER_TEMP/ple.env" --trials "$TRIALS" --out "$RUNNER_TEMP/regrade-out")
           if [ -n "$INPUT_TASKS" ]; then
             ARGS+=(--tasks "$INPUT_TASKS")
           fi
@@ -446,6 +550,6 @@ jobs:
           if-no-files-found: warn
           path: ${{ runner.temp }}/regrade-out/results.json
 
-      - name: Clean up runtime env file
+      - name: Clean up runtime env file and temp entry
         if: always()
-        run: rm -f "$RUNNER_TEMP/ple.env"
+        run: rm -rf "$RUNNER_TEMP/ple.env" "$RUNNER_TEMP/entry"
