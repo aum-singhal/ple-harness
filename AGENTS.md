@@ -2,23 +2,32 @@
 
 This repository is an agent harness submission for **Physical-Engineering's Last Exam (PLE)**. It starts from `google-research/ple`'s `sample_submissions/custom-openai/`.
 
+## Session Boundaries (Must Follow)
+
+Every agent/run must honour these boundaries to avoid silent disqualifications or wasted GitHub Actions jobs:
+
+1. **Fair play & hygiene:** No hard-coded task IDs, no reading reference graders/outputs at runtime, no `.env`/API keys/raw Hugging Face caches in git, and no Git LFS or symlinks inside `artifacts/`.
+2. **Stage 2 container contract:** Everything installed by `submission.yaml` lives under `/opt/harness` (`<= 2 GiB` compressed, `uv venv --python 3.12 /opt/harness/venv`, 30-min build timeout, `serve` binds `0.0.0.0:$PORT` within 120s). Runtime sandbox per task: 2 CPUs, 4 GB RAM, 1 GB writable `/tmp` & `$HOME`, 6-hr limit, no web search or external APIs.
+3. **Artifact limits:** `artifacts/` must be an unpacked directory at repo root, `<= 512 MiB` and `<= 10,000` files, produced by `eval/run.py`.
+
 ## Hard Rules
 
-- **No hard-coded task IDs or task-specific outputs.** The harness must generalize to the 56 hidden Stage 2 test tasks. Reading `artifacts/` at build or run time is forbidden and stripped by the evaluator.
-- **No secrets in the repo.** Never commit API keys, tokens, or `.env` files. Read model configuration only from the evaluator-injected environment variables (`MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_NAME`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY`).
+- **No hard-coded task IDs or task-specific outputs.** The harness must generalize to the 56 hidden Stage 2 test tasks. Reading `artifacts/` or reference graders/outputs at build or run time is forbidden and stripped by the evaluator.
+- **No secrets or raw caches in the repo.** Never commit API keys, tokens, `.env` files, or raw Hugging Face caches. Read model configuration only from the evaluator-injected environment variables (`MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_NAME`, `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY`).
 - **No provider-hosted tools.** Gemini Google Search / URL context / code execution, Claude web search / web fetch / code execution, and OpenAI `web_search_options` / hosted tools are rejected with HTTP `400`. Use only function tools executed inside the task container.
-- **No symlinks or Git LFS.** Commit regular files directly. Avoid git submodules unless they use public `https://` URLs. Keep `core.autocrlf` from converting shell scripts to CRLF.
+- **No symlinks or Git LFS.** Commit regular files directly (including inside `artifacts/`). Avoid git submodules unless they use public `https://` URLs. Keep `core.autocrlf` from converting shell scripts to CRLF.
 
 ## Build & Runtime Bundle Constraints
 
 - **Install everything under `/opt/harness`.** Packages installed via `apt-get` do not carry over from the build container to the serve container.
 - **Use `uv venv --python 3.12 /opt/harness/venv`.** Do **not** use `python3 -m venv`, which symlinks to Debian's Python outside `/opt/harness`.
 - Build limits: 30 minutes max; `/opt/harness` <= 2 GiB packed and <= 8 GiB unpacked; no single file > 8 GiB; no filename or symlink target > 1,024 chars; repository including `.git` history <= 1 GiB.
-- Serve container limits: `linux/amd64`, unprivileged `uid 1000`, read-only root FS, 2 CPUs, 4 GB RAM, 512 processes, 1 GB writable `/tmp`, 1 GB writable `$HOME`. Must accept WebSocket connections on `0.0.0.0:$PORT` within 120 seconds.
+- Serve container limits: `linux/amd64`, unprivileged `uid 1000`, read-only root FS, 2 CPUs, 4 GB RAM, 512 processes, 1 GB writable `/tmp`, 1 GB writable `$HOME`, 6-hour per-task limit, no web search or external APIs. Must accept WebSocket connections on `0.0.0.0:$PORT` within 120 seconds.
 - Do not put harness code in folders named `artifacts/`, `artifact/`, `Artifacts/`, `dev_artifacts/`, `dev-artifacts/`, or `runs/<run>/artifacts/` — the build strips them.
 
 ## `artifacts/` Submission Limits
 
+- Unpacked directory at repo root, produced by `eval/run.py`.
 - Whole `artifacts/` directory: **<= 512 MiB** and **<= 10,000 files**.
 - Per task folder: **<= 256 MiB** and **<= 2,000 deliverable files**.
 - Single deliverable file: **<= 95 MiB** (GitHub refuses files > 100 MiB).
