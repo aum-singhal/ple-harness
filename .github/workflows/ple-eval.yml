@@ -125,13 +125,124 @@ jobs:
             echo "ENTRY_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
           fi
 
+      - name: Start local LiteLLM proxy (GEMINI_API_KEY)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL_PROXY_URL: ${{ secrets.MODEL_PROXY_URL }}
+          MODEL_API_OVERRIDE: ${{ inputs.model_api_override }}
+        run: |
+          OVERRIDE="$(printf '%s' "${MODEL_API_OVERRIDE:-}" | xargs)"
+          if [ -n "${MODEL_PROXY_URL:-}" ] || [ -n "$OVERRIDE" ]; then
+            echo "Skipping local LiteLLM proxy (MODEL_PROXY_URL or model_api_override is set)."
+            exit 0
+          fi
+          if [ -z "${GEMINI_API_KEY:-}" ]; then
+            echo "::warning::GEMINI_API_KEY is not set; skipping local LiteLLM proxy."
+            exit 0
+          fi
+
+          # Copy kit/model_proxy/effort_default.py next to litellm.yaml so LiteLLM 1.90.0 patches
+          # Gemini 4 / Helium thinking parameters to use thinkingLevel instead of thinkingBudget.
+          cp /tmp/ple/kit/model_proxy/effort_default.py "$RUNNER_TEMP/effort_default.py"
+          cat <<'YAML' > "$RUNNER_TEMP/litellm.yaml"
+          model_list:
+            - model_name: gemini-4-hydrogen
+              litellm_params:
+                model: gemini/gemini-4-hydrogen
+                api_key: os.environ/GEMINI_API_KEY
+              model_info:
+                supports_xhigh_reasoning_effort: true
+            - model_name: gemini-helium
+              litellm_params:
+                model: gemini/gemini-helium
+                api_key: os.environ/GEMINI_API_KEY
+              model_info:
+                supports_xhigh_reasoning_effort: true
+            - model_name: gemini-4-neon
+              litellm_params:
+                model: gemini/gemini-4-neon
+                api_key: os.environ/GEMINI_API_KEY
+              model_info:
+                supports_xhigh_reasoning_effort: true
+            - model_name: gemini-4-carbon
+              litellm_params:
+                model: gemini/gemini-4-carbon
+                api_key: os.environ/GEMINI_API_KEY
+            - model_name: gemini-4-argon
+              litellm_params:
+                model: gemini/gemini-4-argon
+                api_key: os.environ/GEMINI_API_KEY
+            - model_name: gemini-3.8-flash
+              litellm_params:
+                model: gemini/gemini-3.8-flash
+                api_key: os.environ/GEMINI_API_KEY
+            - model_name: gemini-3.1-pro-preview
+              litellm_params:
+                model: gemini/gemini-3.1-pro-preview
+                api_key: os.environ/GEMINI_API_KEY
+          litellm_settings:
+            callbacks: [effort_default.instance]
+            drop_params: true
+            num_retries: 3
+            request_timeout: 1800
+          general_settings:
+            master_key: os.environ/MODEL_PROXY_KEY
+          YAML
+
+          PROXY_KEY="$(openssl rand -hex 24)"
+          echo "::add-mask::$PROXY_KEY"
+          export MODEL_PROXY_KEY="$PROXY_KEY"
+          nohup uv run --no-project --python 3.11 --with 'litellm[proxy,google]==1.90.0' litellm \
+            --config "$RUNNER_TEMP/litellm.yaml" --host 0.0.0.0 --port 4000 \
+            >"$RUNNER_TEMP/litellm.log" 2>&1 </dev/null &
+          echo $! > "$RUNNER_TEMP/litellm.pid"
+
+          READY=0
+          for i in $(seq 1 90); do
+            if curl -sf http://localhost:4000/health/liveliness >/dev/null 2>&1; then
+              READY=1
+              echo "LiteLLM proxy ready on port 4000 after ${i}s"
+              break
+            fi
+            if ! kill -0 "$(cat "$RUNNER_TEMP/litellm.pid")" 2>/dev/null; then
+              echo "::error::LiteLLM proxy exited unexpectedly."
+              tail -n 60 "$RUNNER_TEMP/litellm.log" || true
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "::error::Timed out waiting for LiteLLM proxy on port 4000."
+            tail -n 60 "$RUNNER_TEMP/litellm.log" || true
+            exit 1
+          fi
+
+          {
+            printf 'MODEL_PROXY_URL=%s\n' "http://localhost:4000"
+            printf 'MODEL_PROXY_KEY=%s\n' "$PROXY_KEY"
+          } >> "$RUNNER_TEMP/ple.env"
+          echo "Appended MODEL_PROXY_URL and MODEL_PROXY_KEY to runtime env file."
+
       - name: Run kit check
         run: |
           uv run --directory /tmp/ple python -m kit check "$ENTRY_DIR" --env-file "$RUNNER_TEMP/ple.env"
 
-      - name: Clean up runtime env file and temp entry
+      - name: Show LiteLLM proxy log on failure
+        if: failure()
+        run: |
+          if [ -f "$RUNNER_TEMP/litellm.log" ]; then
+            echo "=== LiteLLM proxy log (tail) ==="
+            tail -n 80 "$RUNNER_TEMP/litellm.log"
+          fi
+
+      - name: Clean up LiteLLM proxy, env file, and temp entry
         if: always()
-        run: rm -rf "$RUNNER_TEMP/ple.env" "$RUNNER_TEMP/entry"
+        run: |
+          if [ -f "$RUNNER_TEMP/litellm.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/litellm.pid")" 2>/dev/null || true
+          fi
+          pkill -f "[l]itellm.*--port 4000" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/ple.env" "$RUNNER_TEMP/entry" "$RUNNER_TEMP/litellm.yaml" "$RUNNER_TEMP/effort_default.py" "$RUNNER_TEMP/litellm.pid" "$RUNNER_TEMP/litellm.log"
 
   prepare-matrix:
     name: Prepare Task Batches
@@ -283,6 +394,104 @@ jobs:
             echo "ENTRY_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
           fi
 
+      - name: Start local LiteLLM proxy (GEMINI_API_KEY)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL_PROXY_URL: ${{ secrets.MODEL_PROXY_URL }}
+          MODEL_API_OVERRIDE: ${{ inputs.model_api_override }}
+        run: |
+          OVERRIDE="$(printf '%s' "${MODEL_API_OVERRIDE:-}" | xargs)"
+          if [ -n "${MODEL_PROXY_URL:-}" ] || [ -n "$OVERRIDE" ]; then
+            echo "Skipping local LiteLLM proxy (MODEL_PROXY_URL or model_api_override is set)."
+            exit 0
+          fi
+          if [ -z "${GEMINI_API_KEY:-}" ]; then
+            echo "::warning::GEMINI_API_KEY is not set; skipping local LiteLLM proxy."
+            exit 0
+          fi
+
+          # Copy kit/model_proxy/effort_default.py next to litellm.yaml so LiteLLM 1.90.0 patches
+          # Gemini 4 / Helium thinking parameters to use thinkingLevel instead of thinkingBudget.
+          cp /tmp/ple/kit/model_proxy/effort_default.py "$RUNNER_TEMP/effort_default.py"
+          cat <<'YAML' > "$RUNNER_TEMP/litellm.yaml"
+          model_list:
+            - model_name: gemini-4-hydrogen
+              litellm_params:
+                model: gemini/gemini-4-hydrogen
+                api_key: os.environ/GEMINI_API_KEY
+              model_info:
+                supports_xhigh_reasoning_effort: true
+            - model_name: gemini-helium
+              litellm_params:
+                model: gemini/gemini-helium
+                api_key: os.environ/GEMINI_API_KEY
+              model_info:
+                supports_xhigh_reasoning_effort: true
+            - model_name: gemini-4-neon
+              litellm_params:
+                model: gemini/gemini-4-neon
+                api_key: os.environ/GEMINI_API_KEY
+              model_info:
+                supports_xhigh_reasoning_effort: true
+            - model_name: gemini-4-carbon
+              litellm_params:
+                model: gemini/gemini-4-carbon
+                api_key: os.environ/GEMINI_API_KEY
+            - model_name: gemini-4-argon
+              litellm_params:
+                model: gemini/gemini-4-argon
+                api_key: os.environ/GEMINI_API_KEY
+            - model_name: gemini-3.8-flash
+              litellm_params:
+                model: gemini/gemini-3.8-flash
+                api_key: os.environ/GEMINI_API_KEY
+            - model_name: gemini-3.1-pro-preview
+              litellm_params:
+                model: gemini/gemini-3.1-pro-preview
+                api_key: os.environ/GEMINI_API_KEY
+          litellm_settings:
+            callbacks: [effort_default.instance]
+            drop_params: true
+            num_retries: 3
+            request_timeout: 1800
+          general_settings:
+            master_key: os.environ/MODEL_PROXY_KEY
+          YAML
+
+          PROXY_KEY="$(openssl rand -hex 24)"
+          echo "::add-mask::$PROXY_KEY"
+          export MODEL_PROXY_KEY="$PROXY_KEY"
+          nohup uv run --no-project --python 3.11 --with 'litellm[proxy,google]==1.90.0' litellm \
+            --config "$RUNNER_TEMP/litellm.yaml" --host 0.0.0.0 --port 4000 \
+            >"$RUNNER_TEMP/litellm.log" 2>&1 </dev/null &
+          echo $! > "$RUNNER_TEMP/litellm.pid"
+
+          READY=0
+          for i in $(seq 1 90); do
+            if curl -sf http://localhost:4000/health/liveliness >/dev/null 2>&1; then
+              READY=1
+              echo "LiteLLM proxy ready on port 4000 after ${i}s"
+              break
+            fi
+            if ! kill -0 "$(cat "$RUNNER_TEMP/litellm.pid")" 2>/dev/null; then
+              echo "::error::LiteLLM proxy exited unexpectedly."
+              tail -n 60 "$RUNNER_TEMP/litellm.log" || true
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "::error::Timed out waiting for LiteLLM proxy on port 4000."
+            tail -n 60 "$RUNNER_TEMP/litellm.log" || true
+            exit 1
+          fi
+
+          {
+            printf 'MODEL_PROXY_URL=%s\n' "http://localhost:4000"
+            printf 'MODEL_PROXY_KEY=%s\n' "$PROXY_KEY"
+          } >> "$RUNNER_TEMP/ple.env"
+          echo "Appended MODEL_PROXY_URL and MODEL_PROXY_KEY to runtime env file."
+
       - name: Run eval/run.py for batch
         env:
           BATCH_TASKS: ${{ matrix.tasks }}
@@ -310,9 +519,22 @@ jobs:
             ${{ runner.temp }}/run-out/export.json
             ${{ runner.temp }}/run-out/results.json
 
-      - name: Clean up runtime env file and temp entry
+      - name: Show LiteLLM proxy log on failure
+        if: failure()
+        run: |
+          if [ -f "$RUNNER_TEMP/litellm.log" ]; then
+            echo "=== LiteLLM proxy log (tail) ==="
+            tail -n 80 "$RUNNER_TEMP/litellm.log"
+          fi
+
+      - name: Clean up LiteLLM proxy, env file, and temp entry
         if: always()
-        run: rm -rf "$RUNNER_TEMP/ple.env" "$RUNNER_TEMP/entry"
+        run: |
+          if [ -f "$RUNNER_TEMP/litellm.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/litellm.pid")" 2>/dev/null || true
+          fi
+          pkill -f "[l]itellm.*--port 4000" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/ple.env" "$RUNNER_TEMP/entry" "$RUNNER_TEMP/litellm.yaml" "$RUNNER_TEMP/effort_default.py" "$RUNNER_TEMP/litellm.pid" "$RUNNER_TEMP/litellm.log"
 
   merge-and-check:
     name: Merge & Validate Artifacts
@@ -530,6 +752,104 @@ jobs:
             echo "ENTRY_DIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
           fi
 
+      - name: Start local LiteLLM proxy (GEMINI_API_KEY)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL_PROXY_URL: ${{ secrets.MODEL_PROXY_URL }}
+          MODEL_API_OVERRIDE: ${{ inputs.model_api_override }}
+        run: |
+          OVERRIDE="$(printf '%s' "${MODEL_API_OVERRIDE:-}" | xargs)"
+          if [ -n "${MODEL_PROXY_URL:-}" ] || [ -n "$OVERRIDE" ]; then
+            echo "Skipping local LiteLLM proxy (MODEL_PROXY_URL or model_api_override is set)."
+            exit 0
+          fi
+          if [ -z "${GEMINI_API_KEY:-}" ]; then
+            echo "::warning::GEMINI_API_KEY is not set; skipping local LiteLLM proxy."
+            exit 0
+          fi
+
+          # Copy kit/model_proxy/effort_default.py next to litellm.yaml so LiteLLM 1.90.0 patches
+          # Gemini 4 / Helium thinking parameters to use thinkingLevel instead of thinkingBudget.
+          cp /tmp/ple/kit/model_proxy/effort_default.py "$RUNNER_TEMP/effort_default.py"
+          cat <<'YAML' > "$RUNNER_TEMP/litellm.yaml"
+          model_list:
+            - model_name: gemini-4-hydrogen
+              litellm_params:
+                model: gemini/gemini-4-hydrogen
+                api_key: os.environ/GEMINI_API_KEY
+              model_info:
+                supports_xhigh_reasoning_effort: true
+            - model_name: gemini-helium
+              litellm_params:
+                model: gemini/gemini-helium
+                api_key: os.environ/GEMINI_API_KEY
+              model_info:
+                supports_xhigh_reasoning_effort: true
+            - model_name: gemini-4-neon
+              litellm_params:
+                model: gemini/gemini-4-neon
+                api_key: os.environ/GEMINI_API_KEY
+              model_info:
+                supports_xhigh_reasoning_effort: true
+            - model_name: gemini-4-carbon
+              litellm_params:
+                model: gemini/gemini-4-carbon
+                api_key: os.environ/GEMINI_API_KEY
+            - model_name: gemini-4-argon
+              litellm_params:
+                model: gemini/gemini-4-argon
+                api_key: os.environ/GEMINI_API_KEY
+            - model_name: gemini-3.8-flash
+              litellm_params:
+                model: gemini/gemini-3.8-flash
+                api_key: os.environ/GEMINI_API_KEY
+            - model_name: gemini-3.1-pro-preview
+              litellm_params:
+                model: gemini/gemini-3.1-pro-preview
+                api_key: os.environ/GEMINI_API_KEY
+          litellm_settings:
+            callbacks: [effort_default.instance]
+            drop_params: true
+            num_retries: 3
+            request_timeout: 1800
+          general_settings:
+            master_key: os.environ/MODEL_PROXY_KEY
+          YAML
+
+          PROXY_KEY="$(openssl rand -hex 24)"
+          echo "::add-mask::$PROXY_KEY"
+          export MODEL_PROXY_KEY="$PROXY_KEY"
+          nohup uv run --no-project --python 3.11 --with 'litellm[proxy,google]==1.90.0' litellm \
+            --config "$RUNNER_TEMP/litellm.yaml" --host 0.0.0.0 --port 4000 \
+            >"$RUNNER_TEMP/litellm.log" 2>&1 </dev/null &
+          echo $! > "$RUNNER_TEMP/litellm.pid"
+
+          READY=0
+          for i in $(seq 1 90); do
+            if curl -sf http://localhost:4000/health/liveliness >/dev/null 2>&1; then
+              READY=1
+              echo "LiteLLM proxy ready on port 4000 after ${i}s"
+              break
+            fi
+            if ! kill -0 "$(cat "$RUNNER_TEMP/litellm.pid")" 2>/dev/null; then
+              echo "::error::LiteLLM proxy exited unexpectedly."
+              tail -n 60 "$RUNNER_TEMP/litellm.log" || true
+              exit 1
+            fi
+            sleep 1
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "::error::Timed out waiting for LiteLLM proxy on port 4000."
+            tail -n 60 "$RUNNER_TEMP/litellm.log" || true
+            exit 1
+          fi
+
+          {
+            printf 'MODEL_PROXY_URL=%s\n' "http://localhost:4000"
+            printf 'MODEL_PROXY_KEY=%s\n' "$PROXY_KEY"
+          } >> "$RUNNER_TEMP/ple.env"
+          echo "Appended MODEL_PROXY_URL and MODEL_PROXY_KEY to runtime env file."
+
       - name: Regrade artifacts/
         env:
           INPUT_TASKS: ${{ inputs.tasks }}
@@ -550,6 +870,19 @@ jobs:
           if-no-files-found: warn
           path: ${{ runner.temp }}/regrade-out/results.json
 
-      - name: Clean up runtime env file and temp entry
+      - name: Show LiteLLM proxy log on failure
+        if: failure()
+        run: |
+          if [ -f "$RUNNER_TEMP/litellm.log" ]; then
+            echo "=== LiteLLM proxy log (tail) ==="
+            tail -n 80 "$RUNNER_TEMP/litellm.log"
+          fi
+
+      - name: Clean up LiteLLM proxy, env file, and temp entry
         if: always()
-        run: rm -rf "$RUNNER_TEMP/ple.env" "$RUNNER_TEMP/entry"
+        run: |
+          if [ -f "$RUNNER_TEMP/litellm.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/litellm.pid")" 2>/dev/null || true
+          fi
+          pkill -f "[l]itellm.*--port 4000" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/ple.env" "$RUNNER_TEMP/entry" "$RUNNER_TEMP/litellm.yaml" "$RUNNER_TEMP/effort_default.py" "$RUNNER_TEMP/litellm.pid" "$RUNNER_TEMP/litellm.log"
