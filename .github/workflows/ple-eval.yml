@@ -1,0 +1,451 @@
+name: PLE Eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Evaluation mode to run"
+        type: choice
+        required: true
+        default: smoke
+        options:
+          - smoke
+          - batch
+          - full-29
+          - regrade-artifacts
+      tasks:
+        description: "Optional comma-separated task IDs (overrides default batching)"
+        type: string
+        required: false
+        default: ""
+      trials:
+        description: "Number of concurrent tasks (--trials)"
+        type: string
+        required: false
+        default: "1"
+      commit_artifacts:
+        description: "Commit validated artifacts/ to the eval-artifacts branch"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  smoke:
+    name: Smoke Check (kit check)
+    if: inputs.mode == 'smoke'
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - name: Free disk space
+        uses: endersonmenezes/free-disk-space@v4
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_swap: true
+
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install uv and Harbor
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          uv --version
+          uv tool install harbor==0.20.0 --with websockets
+          harbor --version
+
+      - name: Clone google-research/ple to /tmp/ple
+        run: |
+          rm -rf /tmp/ple
+          git clone --depth 1 https://github.com/google-research/ple.git /tmp/ple
+
+      - name: Write runtime env file outside workspace
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL_PROXY_URL: ${{ secrets.MODEL_PROXY_URL }}
+          MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
+          JUDGE_BASE_URL: ${{ secrets.JUDGE_BASE_URL }}
+          JUDGE_API_KEY: ${{ secrets.JUDGE_API_KEY }}
+          JUDGE_MODEL: ${{ secrets.JUDGE_MODEL }}
+        run: |
+          ENV_FILE="$RUNNER_TEMP/ple.env"
+          : > "$ENV_FILE"
+          chmod 600 "$ENV_FILE"
+          for name in HF_TOKEN GEMINI_API_KEY MODEL_PROXY_URL MODEL_PROXY_KEY JUDGE_BASE_URL JUDGE_API_KEY JUDGE_MODEL; do
+            val="${!name:-}"
+            if [ -n "$val" ]; then
+              printf '%s=%s\n' "$name" "$val" >> "$ENV_FILE"
+            fi
+          done
+          echo "Configured env keys (values hidden):"
+          cut -d= -f1 "$ENV_FILE"
+
+      - name: Run kit check
+        run: |
+          uv run --directory /tmp/ple python -m kit check "$GITHUB_WORKSPACE" --env-file "$RUNNER_TEMP/ple.env"
+
+      - name: Clean up runtime env file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/ple.env"
+
+  prepare-matrix:
+    name: Prepare Task Batches
+    if: inputs.mode == 'batch' || inputs.mode == 'full-29'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      batches: ${{ steps.split.outputs.batches }}
+    steps:
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Clone google-research/ple to /tmp/ple
+        run: |
+          rm -rf /tmp/ple
+          git clone --depth 1 https://github.com/google-research/ple.git /tmp/ple
+
+      - name: Build matrix batches from dev_set.yaml
+        id: split
+        env:
+          INPUT_TASKS: ${{ inputs.tasks }}
+        run: |
+          uv run --directory /tmp/ple python - <<'PY'
+          import json
+          import os
+          import yaml
+
+          raw_override = os.environ.get("INPUT_TASKS", "").strip()
+          with open("/tmp/ple/eval/dev_set.yaml", "r", encoding="utf-8") as f:
+              dev = yaml.safe_load(f)
+          all_ids = [t["id"] for t in dev["tasks"]]
+
+          if raw_override:
+              selected = [t.strip() for t in raw_override.split(",") if t.strip()]
+              unknown = [t for t in selected if t not in all_ids]
+              if unknown:
+                  raise SystemExit(f"Unknown task ID(s) in tasks input: {unknown}")
+              if not selected:
+                  raise SystemExit("tasks input was non-empty but contained no valid task IDs")
+              batches = [{"batch_id": "custom", "tasks": ",".join(selected), "count": len(selected)}]
+          else:
+              # Distribute dev tasks evenly across 4 parallel batches (round-robin balances grading types).
+              num_batches = 4
+              buckets = [[] for _ in range(num_batches)]
+              for idx, tid in enumerate(all_ids):
+                  buckets[idx % num_batches].append(tid)
+              batches = [
+                  {"batch_id": f"batch-{i + 1}", "tasks": ",".join(b), "count": len(b)}
+                  for i, b in enumerate(buckets)
+                  if b
+              ]
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"batches={json.dumps(batches)}\n")
+          print(json.dumps(batches, indent=2))
+          PY
+
+  eval-batch:
+    name: Eval ${{ matrix.batch_id }} (${{ matrix.count }} tasks)
+    needs: prepare-matrix
+    if: inputs.mode == 'batch' || inputs.mode == 'full-29'
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare-matrix.outputs.batches) }}
+    steps:
+      - name: Free disk space
+        uses: endersonmenezes/free-disk-space@v4
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_swap: true
+
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install uv and Harbor
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          uv --version
+          uv tool install harbor==0.20.0 --with websockets
+          harbor --version
+
+      - name: Clone google-research/ple to /tmp/ple
+        run: |
+          rm -rf /tmp/ple
+          git clone --depth 1 https://github.com/google-research/ple.git /tmp/ple
+
+      - name: Write runtime env file outside workspace
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL_PROXY_URL: ${{ secrets.MODEL_PROXY_URL }}
+          MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
+          JUDGE_BASE_URL: ${{ secrets.JUDGE_BASE_URL }}
+          JUDGE_API_KEY: ${{ secrets.JUDGE_API_KEY }}
+          JUDGE_MODEL: ${{ secrets.JUDGE_MODEL }}
+        run: |
+          ENV_FILE="$RUNNER_TEMP/ple.env"
+          : > "$ENV_FILE"
+          chmod 600 "$ENV_FILE"
+          for name in HF_TOKEN GEMINI_API_KEY MODEL_PROXY_URL MODEL_PROXY_KEY JUDGE_BASE_URL JUDGE_API_KEY JUDGE_MODEL; do
+            val="${!name:-}"
+            if [ -n "$val" ]; then
+              printf '%s=%s\n' "$name" "$val" >> "$ENV_FILE"
+            fi
+          done
+          echo "Configured env keys (values hidden):"
+          cut -d= -f1 "$ENV_FILE"
+
+      - name: Run eval/run.py for batch
+        env:
+          BATCH_TASKS: ${{ matrix.tasks }}
+          TRIALS: ${{ inputs.trials }}
+        run: |
+          rm -rf "$RUNNER_TEMP/run-out"
+          mkdir -p "$RUNNER_TEMP/run-out"
+          uv run --directory /tmp/ple python eval/run.py "$GITHUB_WORKSPACE" \
+            --tasks "$BATCH_TASKS" \
+            --trials "$TRIALS" \
+            --out "$RUNNER_TEMP/run-out" \
+            --no-export \
+            --env-file "$RUNNER_TEMP/ple.env"
+
+      - name: Upload batch run output
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ple-batch-${{ matrix.batch_id }}
+          retention-days: 7
+          include-hidden-files: true
+          if-no-files-found: warn
+          path: |
+            ${{ runner.temp }}/run-out/artifacts/
+            ${{ runner.temp }}/run-out/export.json
+            ${{ runner.temp }}/run-out/results.json
+
+      - name: Clean up runtime env file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/ple.env"
+
+  merge-and-check:
+    name: Merge & Validate Artifacts
+    needs: [prepare-matrix, eval-batch]
+    if: always() && (inputs.mode == 'batch' || inputs.mode == 'full-29') && needs.prepare-matrix.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Clone google-research/ple to /tmp/ple
+        run: |
+          rm -rf /tmp/ple
+          git clone --depth 1 https://github.com/google-research/ple.git /tmp/ple
+
+      - name: Download batch artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ple-batch-*
+          path: ${{ runner.temp }}/batches
+          merge-multiple: false
+
+      - name: Merge batch artifacts using kit artifacts --from
+        run: |
+          shopt -s nullglob
+          merged=0
+          for batch_dir in "$RUNNER_TEMP"/batches/ple-batch-*; do
+            if [ -f "$batch_dir/artifacts/manifest.json" ]; then
+              echo "=== Merging $batch_dir ==="
+              uv run --directory /tmp/ple python -m kit artifacts "$GITHUB_WORKSPACE" --from "$batch_dir"
+              merged=$((merged + 1))
+            else
+              echo "Skipping $batch_dir (no artifacts/manifest.json)"
+            fi
+          done
+          if [ "$merged" -eq 0 ]; then
+            echo "::error::No batch artifacts found to merge."
+            exit 1
+          fi
+
+      - name: Enforce artifacts/ size, count, symlink, and LFS limits
+        run: |
+          ART_DIR="$GITHUB_WORKSPACE/artifacts"
+          if [ ! -d "$ART_DIR" ]; then
+            echo "::error::artifacts/ directory not found."
+            exit 1
+          fi
+
+          SYMLINKS=$(find "$ART_DIR" -type l)
+          if [ -n "$SYMLINKS" ]; then
+            echo "::error::Symlinks found in artifacts/:"
+            echo "$SYMLINKS"
+            exit 1
+          fi
+
+          FILE_COUNT=$(find "$ART_DIR" -type f | wc -l | tr -d ' ')
+          TOTAL_BYTES=$(find "$ART_DIR" -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}')
+          MAX_BYTES=$((512 * 1024 * 1024))
+          echo "artifacts/ file count: $FILE_COUNT (limit: 10000)"
+          echo "artifacts/ total bytes: $TOTAL_BYTES (limit: $MAX_BYTES = 512 MiB)"
+
+          if [ "$FILE_COUNT" -gt 10000 ]; then
+            echo "::error::artifacts/ exceeds 10,000 files ($FILE_COUNT)."
+            exit 1
+          fi
+          if [ "$TOTAL_BYTES" -gt "$MAX_BYTES" ]; then
+            echo "::error::artifacts/ exceeds 512 MiB ($TOTAL_BYTES bytes)."
+            exit 1
+          fi
+
+          if grep -rl '^version https://git-lfs.github.com/spec/v1$' "$ART_DIR" >/dev/null 2>&1; then
+            echo "::error::Git LFS pointer detected inside artifacts/."
+            exit 1
+          fi
+
+      - name: Run kit artifacts review
+        run: |
+          uv run --directory /tmp/ple python -m kit artifacts "$GITHUB_WORKSPACE"
+
+      - name: Upload merged artifacts/
+        uses: actions/upload-artifact@v7
+        with:
+          name: ple-merged-artifacts
+          retention-days: 7
+          include-hidden-files: true
+          path: ${{ github.workspace }}/artifacts/
+
+      - name: Commit validated artifacts/ to eval-artifacts branch
+        if: inputs.commit_artifacts && needs.eval-batch.result == 'success'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          rm -rf "$RUNNER_TEMP/merged-artifacts"
+          cp -a "$GITHUB_WORKSPACE/artifacts" "$RUNNER_TEMP/merged-artifacts"
+
+          if git ls-remote --exit-code --heads origin eval-artifacts >/dev/null 2>&1; then
+            git fetch origin eval-artifacts:refs/remotes/origin/eval-artifacts
+            git checkout -B eval-artifacts origin/eval-artifacts
+          else
+            git checkout -B eval-artifacts
+          fi
+
+          rm -rf "$GITHUB_WORKSPACE/artifacts"
+          cp -a "$RUNNER_TEMP/merged-artifacts" "$GITHUB_WORKSPACE/artifacts"
+
+          git add -- artifacts
+          BAD=$(git diff --cached --name-only | grep -v '^artifacts/' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Refusing to commit non-artifacts paths: $BAD"
+            exit 1
+          fi
+
+          if git diff --cached --quiet; then
+            echo "No changes in artifacts/ to commit."
+          else
+            git commit -m "chore(eval): update dev-set artifacts from workflow run ${GITHUB_RUN_ID}"
+            git push origin HEAD:eval-artifacts
+          fi
+
+      - name: Clean up runtime env file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/ple.env"
+
+  regrade-artifacts:
+    name: Regrade Committed Artifacts
+    if: inputs.mode == 'regrade-artifacts'
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - name: Free disk space
+        uses: endersonmenezes/free-disk-space@v4
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_swap: true
+
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install uv and Harbor
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+          uv --version
+          uv tool install harbor==0.20.0 --with websockets
+          harbor --version
+
+      - name: Clone google-research/ple to /tmp/ple
+        run: |
+          rm -rf /tmp/ple
+          git clone --depth 1 https://github.com/google-research/ple.git /tmp/ple
+
+      - name: Write runtime env file outside workspace
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL_PROXY_URL: ${{ secrets.MODEL_PROXY_URL }}
+          MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
+          JUDGE_BASE_URL: ${{ secrets.JUDGE_BASE_URL }}
+          JUDGE_API_KEY: ${{ secrets.JUDGE_API_KEY }}
+          JUDGE_MODEL: ${{ secrets.JUDGE_MODEL }}
+        run: |
+          ENV_FILE="$RUNNER_TEMP/ple.env"
+          : > "$ENV_FILE"
+          chmod 600 "$ENV_FILE"
+          for name in HF_TOKEN GEMINI_API_KEY MODEL_PROXY_URL MODEL_PROXY_KEY JUDGE_BASE_URL JUDGE_API_KEY JUDGE_MODEL; do
+            val="${!name:-}"
+            if [ -n "$val" ]; then
+              printf '%s=%s\n' "$name" "$val" >> "$ENV_FILE"
+            fi
+          done
+          echo "Configured env keys (values hidden):"
+          cut -d= -f1 "$ENV_FILE"
+
+      - name: Regrade artifacts/
+        env:
+          INPUT_TASKS: ${{ inputs.tasks }}
+          TRIALS: ${{ inputs.trials }}
+        run: |
+          ARGS=(--artifacts "$GITHUB_WORKSPACE" --env-file "$RUNNER_TEMP/ple.env" --trials "$TRIALS" --out "$RUNNER_TEMP/regrade-out")
+          if [ -n "$INPUT_TASKS" ]; then
+            ARGS+=(--tasks "$INPUT_TASKS")
+          fi
+          uv run --directory /tmp/ple python eval/run.py "${ARGS[@]}"
+
+      - name: Upload regrade results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ple-regrade-results
+          retention-days: 7
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/regrade-out/results.json
+
+      - name: Clean up runtime env file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/ple.env"
