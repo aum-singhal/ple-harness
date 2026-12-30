@@ -21,9 +21,11 @@ provides a complete answer without calling a tool. That answer becomes the final
 message. Calls go to the Chat Completions API, or to the Responses API for
 OpenAI's GPT-6 models (`RESPONSES_MODELS`).
 
-Optional environment variables: `MAX_OUTPUT_TOKENS` (default `32000`),
-`COMPACT_AT_TOKENS` (default `150000`), and `REASONING_EFFORT` (default `max`
-for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
+Optional environment variables: `MAX_OUTPUT_TOKENS` (or `MAX_TOKENS`, default
+`32768`), `COMPACT_AT_TOKENS` (default `150000`), and `REASONING_EFFORT`
+(default `max` for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models;
+clamped to `{low, medium, high, xhigh}` for Gemini 4 models so `minimal` is
+never sent).
 """
 
 from __future__ import annotations
@@ -45,9 +47,26 @@ MODEL = os.environ.get("MODEL_NAME", "")
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
 # overrides it.
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
-EFFORT = os.environ.get("REASONING_EFFORT") or (
-    "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
-)
+GEMINI_4_EFFORTS = ("low", "medium", "high", "xhigh")
+
+
+def resolve_effort(model: str, raw: str | None) -> str:
+  """Resolves `reasoning_effort`, clamping Gemini 4 models to valid levels."""
+  low = model.lower()
+  value = (raw or "").strip().lower()
+  if "gemini-4" in low or "hydrogen" in low:
+    if value in GEMINI_4_EFFORTS:
+      return value
+    if value == "max":
+      return "xhigh"
+    # Never send `minimal` or `none` (HTTP 400 on Gemini 4 Hydrogen/Carbon/Neon).
+    return "high"
+  if value:
+    return value
+  return "max" if any(m in low for m in MAX_EFFORT_MODELS) else "high"
+
+
+EFFORT = resolve_effort(MODEL, os.environ.get("REASONING_EFFORT"))
 # OpenAI's GPT-6 models only support function tools combined with
 # reasoning_effort on the Responses API. Other models also switch to
 # /v1/responses if /v1/chat/completions returns a 400 directing them there.
@@ -123,8 +142,11 @@ DELTA_FIELDS = {
 }
 
 client = openai.AsyncOpenAI(
-    base_url=os.environ.get("MODEL_BASE_URL"),
-    api_key=os.environ.get("MODEL_API_KEY") or "none",
+    base_url=os.environ.get("MODEL_BASE_URL")
+    or os.environ.get("OPENAI_BASE_URL"),
+    api_key=os.environ.get("MODEL_API_KEY")
+    or os.environ.get("OPENAI_API_KEY")
+    or "none",
     max_retries=0,
     timeout=900,
 )
@@ -469,7 +491,29 @@ def marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     `messages` itself for other models, or the marked copy for Claude.
   """
   if not CACHE_MARK:
-    return messages
+    out = []
+    changed = False
+    for m in messages:
+      nm = m
+      if "cache_control" in m:
+        nm = {k: v for k, v in m.items() if k != "cache_control"}
+        changed = True
+      content = nm.get("content")
+      if isinstance(content, list) and any(
+          isinstance(b, dict) and "cache_control" in b for b in content
+      ):
+        nm = {
+            **nm,
+            "content": [
+                {k: v for k, v in b.items() if k != "cache_control"}
+                if isinstance(b, dict)
+                else b
+                for b in content
+            ],
+        }
+        changed = True
+      out.append(nm)
+    return out if changed else messages
   out = list(messages)
   for i in {0, len(out) - 1}:
     m, content = out[i], out[i].get("content")
@@ -554,11 +598,15 @@ def chat_usage(usage: Any) -> Any:
   if usage is None:
     return None
   details = getattr(usage, "input_tokens_details", None)
+  out_details = getattr(usage, "output_tokens_details", None)
   return types.SimpleNamespace(
       prompt_tokens=usage.input_tokens or 0,
       completion_tokens=usage.output_tokens or 0,
       prompt_tokens_details=types.SimpleNamespace(
           cached_tokens=getattr(details, "cached_tokens", 0) or 0
+      ),
+      completion_tokens_details=types.SimpleNamespace(
+          reasoning_tokens=getattr(out_details, "reasoning_tokens", 0) or 0
       ),
   )
 
@@ -809,7 +857,11 @@ class Agent:
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
     # when the context window has less room beside the prompt.
-    self.output_ceiling = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+    self.output_ceiling = int(
+        os.environ.get("MAX_OUTPUT_TOKENS")
+        or os.environ.get("MAX_TOKENS")
+        or "32768"
+    )
     self.context_window: int | None = None  # learned from a context-full error
     self.max_output = self.output_ceiling  # the limit the last call asked for
     # max_tokens once an endpoint refuses this one
@@ -1493,9 +1545,22 @@ class Agent:
         )
         or 0
     )
-    await self.session.usage(
-        MODEL, usage.prompt_tokens or 0, usage.completion_tokens or 0, cached
+    reasoning = (
+        getattr(
+            getattr(usage, "completion_tokens_details", None),
+            "reasoning_tokens",
+            0,
+        )
+        or 0
     )
+    prompt = usage.prompt_tokens or 0
+    completion = usage.completion_tokens or 0
+    if reasoning:
+      await self.session.log(
+          f"usage: prompt={prompt} completion={completion} cached={cached}"
+          f" reasoning={reasoning}"
+      )
+    await self.session.usage(MODEL, prompt, completion, cached)
 
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
     """Dispatches a tool call by `name` and returns its clipped text output.

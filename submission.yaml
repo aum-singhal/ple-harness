@@ -13,13 +13,16 @@
 # limitations under the License.
 
 name: custom-openai
-model_api: google-cloud/gemini-4-hydrogen
+# DEV RUNS ONLY: uses Google AI Studio directly via GEMINI_API_KEY.
+# IMPORTANT: Flip back to `google-cloud/gemini-4-hydrogen` right before final Stage 2 submission.
+model_api: gemini/gemini-4-hydrogen
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 # Gemini 4 Hydrogen has a 1,048,576-token shared context window (up to 65,536 output tokens per standard request)
-# and supports low, medium, high, and xhigh reasoning_effort (never pass thinkingBudget).
+# and supports low, medium, high, and xhigh reasoning_effort (never minimal or thinking_budget).
 env:
   COMPACT_AT_TOKENS: "150000"
-  REASONING_EFFORT: "xhigh"
+  REASONING_EFFORT: "high"
+  MAX_OUTPUT_TOKENS: "32768"
