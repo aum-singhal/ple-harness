@@ -275,18 +275,18 @@ jobs:
 
       - name: Merge batch artifacts using kit artifacts --from
         run: |
-          shopt -s nullglob
           merged=0
-          for batch_dir in "$RUNNER_TEMP"/batches/ple-batch-*; do
-            if [ -f "$batch_dir/artifacts/manifest.json" ]; then
-              echo "=== Merging $batch_dir ==="
-              uv run --directory /tmp/ple python -m kit artifacts "$GITHUB_WORKSPACE" --from "$batch_dir"
-              merged=$((merged + 1))
-            else
-              echo "Skipping $batch_dir (no artifacts/manifest.json)"
-            fi
-          done
+          # actions/download-artifact extracts a single matching artifact directly into `path`,
+          # and multiple matching artifacts into `<path>/<name>/` subdirectories.
+          while IFS= read -r manifest; do
+            batch_dir="$(dirname "$(dirname "$manifest")")"
+            echo "=== Merging $batch_dir ==="
+            uv run --directory /tmp/ple python -m kit artifacts "$GITHUB_WORKSPACE" --from "$batch_dir"
+            merged=$((merged + 1))
+          done < <(find "$RUNNER_TEMP/batches" -maxdepth 3 -type f -path '*/artifacts/manifest.json' | sort)
           if [ "$merged" -eq 0 ]; then
+            echo "Downloaded contents under $RUNNER_TEMP/batches:"
+            find "$RUNNER_TEMP/batches" -maxdepth 3 | sort || true
             echo "::error::No batch artifacts found to merge."
             exit 1
           fi
