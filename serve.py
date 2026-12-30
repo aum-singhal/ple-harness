@@ -21,28 +21,72 @@ provides a complete answer without calling a tool. That answer becomes the final
 message. Calls go to the Chat Completions API, or to the Responses API for
 OpenAI's GPT-6 models (`RESPONSES_MODELS`).
 
-Optional environment variables: `MAX_OUTPUT_TOKENS` (or `MAX_TOKENS`, default
-`32768`), `COMPACT_AT_TOKENS` (default `150000`), and `REASONING_EFFORT`
-(default `max` for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models;
-clamped to `{low, medium, high, xhigh}` for Gemini 4 models so `minimal` is
-never sent).
+Optional environment variables: `HARNESS_MODEL_PROFILE` (`auto` | `nim` |
+`gemini-hydrogen`), `MAX_OUTPUT_TOKENS` (or `MAX_TOKENS`, default `32768`),
+`COMPACT_AT_TOKENS` (default `150000`), `REASONING_EFFORT` (default `max` for
+Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models; clamped to
+`{low, medium, high, xhigh}` for Gemini 4 models so `minimal` is never sent),
+`NIM_MAX_RPM` (default `10` for `nim`, `0` otherwise), `NIM_ENABLE_THINKING`
+(default `1`), `NIM_FORCE_NONEMPTY_CONTENT` (default `1`),
+`NIM_SEND_REASONING_EFFORT` (default `0`), and `STREAM_RESPONSES` (default
+`1`).
 """
 
 from __future__ import annotations
 
 import asyncio
+import datetime
+import email.utils
 import json
 import os
 import posixpath
+import random
 import re
 import sys
+import time
 import types
 from typing import Any
 
 import openai
 import taskbridge
 
+
+def _env_bool(name: str, default: bool) -> bool:
+  raw = os.environ.get(name)
+  if raw is None or raw.strip() == "":
+    return default
+  return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def detect_profile(
+    model: str, base_url: str | None, raw_profile: str | None = None
+) -> str:
+  """Selects provider profile (`nim`, `gemini-hydrogen`, or `default`)."""
+  override = (raw_profile or "auto").strip().lower()
+  if override in ("nim", "gemini-hydrogen"):
+    return override
+  low_url = (base_url or "").lower()
+  low_model = (model or "").lower()
+  if "integrate.api.nvidia.com" in low_url or "nemotron" in low_model:
+    return "nim"
+  if "gemini-4-hydrogen" in low_model:
+    return "gemini-hydrogen"
+  return "default"
+
+
 MODEL = os.environ.get("MODEL_NAME", "")
+BASE_URL = (
+    os.environ.get("MODEL_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or ""
+)
+API_KEY = (
+    os.environ.get("MODEL_API_KEY")
+    or os.environ.get("OPENAI_API_KEY")
+    or "none"
+)
+PROFILE = detect_profile(
+    MODEL, BASE_URL, os.environ.get("HARNESS_MODEL_PROFILE")
+)
+
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
 # overrides it.
@@ -66,7 +110,117 @@ def resolve_effort(model: str, raw: str | None) -> str:
   return "max" if any(m in low for m in MAX_EFFORT_MODELS) else "high"
 
 
+def build_effort(profile: str, model: str, raw: str | None) -> dict[str, str]:
+  """Returns the `reasoning_effort` request kwarg dict for `profile`."""
+  if profile == "nim":
+    if _env_bool("NIM_SEND_REASONING_EFFORT", False) and (raw or "").strip():
+      return {"reasoning_effort": raw.strip().lower()}
+    return {}
+  return {"reasoning_effort": resolve_effort(model, raw)}
+
+
+def build_extra_body(profile: str) -> dict[str, Any]:
+  """Returns provider-specific `extra_body` kwargs for `profile`."""
+  if profile != "nim":
+    return {}
+  kwargs: dict[str, Any] = {}
+  if _env_bool("NIM_ENABLE_THINKING", True):
+    kwargs["enable_thinking"] = True
+  if _env_bool("NIM_FORCE_NONEMPTY_CONTENT", True):
+    kwargs["force_nonempty_content"] = True
+  return {"chat_template_kwargs": kwargs} if kwargs else {}
+
+
+def resolve_rpm(profile: str, raw: str | None) -> float:
+  """Resolves proactive RPM cap (safe default 10 for nim, 0 disabled else)."""
+  if raw is not None and raw.strip() != "":
+    try:
+      return max(0.0, float(raw.strip()))
+    except ValueError:
+      pass
+  # Default 10 RPM keeps 4 parallel matrix batches safely under NIM's ~40 RPM cap.
+  return 10.0 if profile == "nim" else 0.0
+
+
+def parse_retry_after(exc: Any) -> float | None:
+  """Parses numeric or HTTP-date `Retry-After` header from an API exception."""
+  response = getattr(exc, "response", None)
+  headers = getattr(response, "headers", None)
+  if not headers:
+    return None
+  raw = headers.get("retry-after") or headers.get("Retry-After")
+  if not raw:
+    return None
+  text = str(raw).strip()
+  try:
+    return max(0.0, float(text))
+  except ValueError:
+    pass
+  try:
+    dt = email.utils.parsedate_to_datetime(text)
+    if dt.tzinfo is None:
+      dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return max(
+        0.0, (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+    )
+  except (TypeError, ValueError, OverflowError):
+    return None
+
+
+def backoff_delay(
+    attempt: int,
+    base: float = 2.0,
+    cap: float = 60.0,
+    retry_after: float | None = None,
+) -> float:
+  """Returns `Retry-After` if provided, else full-jitter exponential backoff."""
+  if retry_after is not None:
+    return retry_after
+  ceiling = min(cap, base * (2 ** max(0, attempt)))
+  return random.uniform(0.0, ceiling)
+
+
+class RPMPacer:
+  """Monotonic-clock request pacer with small jitter to prevent RPM bursts."""
+
+  def __init__(
+      self,
+      max_rpm: float,
+      clock=time.monotonic,
+      sleeper=asyncio.sleep,
+      jitter_fn=None,
+  ):
+    self.max_rpm = max(0.0, float(max_rpm))
+    self._clock = clock
+    self._sleep = sleeper
+    self._jitter = jitter_fn or (lambda: random.uniform(0.05, 0.35))
+    self._next_allowed = 0.0
+
+  async def wait(self, time_left_fn=None, reserve: float = 0.0) -> float:
+    """Sleeps as needed before the next request, returning seconds slept."""
+    if self.max_rpm <= 0:
+      return 0.0
+    interval = 60.0 / self.max_rpm
+    now = self._clock()
+    delay = max(0.0, self._next_allowed - now)
+    if delay > 0:
+      if time_left_fn is not None:
+        left = time_left_fn()
+        if left is not None and left - delay < reserve:
+          raise OutOfTime(f"not enough time left to wait {delay:.1f}s for RPM pacer")
+      await self._sleep(delay)
+    after = self._clock()
+    self._next_allowed = after + interval + max(0.0, self._jitter())
+    return delay
+
+
 EFFORT = resolve_effort(MODEL, os.environ.get("REASONING_EFFORT"))
+STREAM_RESPONSES = _env_bool("STREAM_RESPONSES", True)
+MAX_429_ATTEMPTS = 15
+MAX_TRANSIENT_ATTEMPTS = 5
+BACKOFF_BASE_SEC = 2.0
+BACKOFF_CAP_SEC = 60.0
+
 # OpenAI's GPT-6 models only support function tools combined with
 # reasoning_effort on the Responses API. Other models also switch to
 # /v1/responses if /v1/chat/completions returns a 400 directing them there.
@@ -76,7 +230,7 @@ RESPONSES_ONLY = re.compile(
 )
 # Claude reuses a cached prompt prefix only where a request marks one
 # (marked()); other models cache on their own.
-CACHE_MARK = "claude" in MODEL.lower()
+CACHE_MARK = PROFILE == "default" and "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
 TOOL_RESULT_CHARS = 30_000
 # MCP tools are offered as functions up to this many characters of JSON in all
@@ -142,11 +296,8 @@ DELTA_FIELDS = {
 }
 
 client = openai.AsyncOpenAI(
-    base_url=os.environ.get("MODEL_BASE_URL")
-    or os.environ.get("OPENAI_BASE_URL"),
-    api_key=os.environ.get("MODEL_API_KEY")
-    or os.environ.get("OPENAI_API_KEY")
-    or "none",
+    base_url=BASE_URL or None,
+    api_key=API_KEY,
     max_retries=0,
     timeout=900,
 )
@@ -864,10 +1015,21 @@ class Agent:
     )
     self.context_window: int | None = None  # learned from a context-full error
     self.max_output = self.output_ceiling  # the limit the last call asked for
-    # max_tokens once an endpoint refuses this one
-    self.token_limit = "max_completion_tokens"
-    # empty once an endpoint refuses it
-    self.effort = {"reasoning_effort": EFFORT}
+    self.profile = PROFILE
+    self.token_limit = (
+        "max_tokens"
+        if self.profile in ("gemini-hydrogen", "nim")
+        else "max_completion_tokens"
+    )
+    # empty on NIM unless explicitly enabled, or once an endpoint refuses it
+    self.effort = build_effort(
+        self.profile, MODEL, os.environ.get("REASONING_EFFORT")
+    )
+    self.extra_body = build_extra_body(self.profile)
+    self.stream_enabled = STREAM_RESPONSES
+    self.pacer = RPMPacer(
+        resolve_rpm(self.profile, os.environ.get("NIM_MAX_RPM"))
+    )
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
@@ -1131,12 +1293,30 @@ class Agent:
         reason.
     """
     reserve = self.finish_margin if reserve is None else reserve
-    waits = iter(RETRY_WAITS)
+    attempt_429 = 0
+    attempt_other = 0
+    stream_drops = 0
+    use_stream = self.stream_enabled
     while True:
+      await self.pacer.wait(self.session.time_left, reserve)
+      is_429 = False
+      retry_after: float | None = None
       try:
-        reply = await self.stream(self.messages, tool_choice, reserve, head)
+        reply = await self.stream(
+            self.messages, tool_choice, reserve, head, use_stream=use_stream
+        )
         if reply.finish is None:
           raise StreamCut("the stream ended without a finish reason")
+        if reply.finish != "length":
+          for call in reply.calls.values():
+            raw_args = call.get("arguments") or ""
+            if raw_args:
+              try:
+                json.loads(raw_args)
+              except json.JSONDecodeError as exc:
+                raise StreamCut(
+                    f"incomplete tool_call JSON arguments: {exc}"
+                ) from exc
         await self.record(reply)
         return reply
       except openai.APIStatusError as exc:
@@ -1144,6 +1324,9 @@ class Agent:
           continue
         if not (exc.status_code in (408, 409, 429) or exc.status_code >= 500):
           raise
+        is_429 = exc.status_code == 429
+        if is_429:
+          retry_after = parse_retry_after(exc)
         failure = exc
       except StreamBadRequest as exc:
         if await self.remedy(str(exc)):
@@ -1151,19 +1334,40 @@ class Agent:
         raise
       # a connection error, a timeout, or a stream that errored or ended early
       except (openai.APIError, StreamCut) as exc:
+        if isinstance(exc, StreamCut) and use_stream:
+          stream_drops += 1
+          if stream_drops >= 2:
+            use_stream = False
+            await self.session.log(
+                "2 consecutive stream drops; falling back to non-streaming"
+            )
         failure = exc
-      wait = next(waits, None)
-      if wait is None:
-        raise failure
+      if is_429:
+        if attempt_429 >= MAX_429_ATTEMPTS:
+          raise failure
+        wait = backoff_delay(
+            attempt_429,
+            base=BACKOFF_BASE_SEC,
+            cap=BACKOFF_CAP_SEC,
+            retry_after=retry_after,
+        )
+        attempt_429 += 1
+      else:
+        if attempt_other >= MAX_TRANSIENT_ATTEMPTS:
+          raise failure
+        wait = backoff_delay(
+            attempt_other, base=BACKOFF_BASE_SEC, cap=BACKOFF_CAP_SEC
+        )
+        attempt_other += 1
       left = self.session.time_left()
       if left is not None and left - wait < reserve:
         await self.session.log(
             f"model call failed ({str(failure)[:300]}); no time left to wait"
-            f" {wait}s"
+            f" {wait:.1f}s"
         )
         raise OutOfTime(str(failure)[:300]) from failure
       await self.session.log(
-          f"model call failed ({str(failure)[:300]}); again in {wait}s"
+          f"model call failed ({str(failure)[:300]}); again in {wait:.1f}s"
       )
       await asyncio.sleep(wait)
 
@@ -1200,8 +1404,22 @@ class Agent:
         self.use_responses(error)
         or self.use_max_tokens(error)
         or self.drop_effort(error)
+        or self.drop_extra_body(error)
         or self.shrink_output(error)
     )
+
+  def drop_extra_body(self, error: str) -> bool:
+    """Drops `extra_body` kwargs (e.g. `chat_template_kwargs`) if rejected."""
+    if not self.extra_body:
+      return False
+    if not re.search(
+        r"chat_template_kwargs|enable_thinking|force_nonempty_content|extra_body",
+        error,
+        re.I,
+    ):
+      return False
+    self.extra_body = {}
+    return True
 
   def use_responses(self, error: str) -> bool:
     """Switches to the Responses API if a Chat Completions 400 points there.
@@ -1367,8 +1585,9 @@ class Agent:
       tool_choice: str,
       reserve: float,
       head: str | None = None,
+      use_stream: bool = True,
   ) -> Reply:
-    """Streams a single chat completion call up to `reserve` seconds before end.
+    """Calls Chat Completions (streaming or non-streaming) up to `reserve` before end.
 
     If `head` is provided and the stream is cut off or cancelled, updates
     `self.session.final_message` with `visible(head + reply.text)`.
@@ -1378,6 +1597,7 @@ class Agent:
       tool_choice: OpenAI `tool_choice` setting (`"auto"` or `"none"`).
       reserve: Seconds to hold back before the session deadline.
       head: Prefix text from an earlier truncated response, or `None`.
+      use_stream: Whether to stream SSE chunks (`False` for non-streaming).
 
     Returns:
       The accumulated `Reply` instance.
@@ -1394,15 +1614,41 @@ class Agent:
       if self.responses:
         await self.respond(reply, messages, tool_choice)
         return
+      req: dict[str, Any] = {
+          "model": MODEL,
+          "messages": marked(messages),
+          "tools": self.tools,
+          "tool_choice": tool_choice,
+          **self.effort,
+          self.token_limit: self.max_output,
+      }
+      if self.extra_body:
+        req["extra_body"] = self.extra_body
+      if not use_stream:
+        resp = await client.chat.completions.create(**req, stream=False)
+        reply.usage = getattr(resp, "usage", None)
+        choices = getattr(resp, "choices", None) or []
+        if not choices:
+          return
+        choice = choices[0]
+        reply.finish = getattr(choice, "finish_reason", None)
+        msg = getattr(choice, "message", None)
+        if msg is None:
+          return
+        reply.text = getattr(msg, "content", None) or ""
+        reply.reasoning = (
+            getattr(msg, "reasoning_content", None)
+            or getattr(msg, "reasoning", None)
+            or ""
+        )
+        reply.extra = merged(reply.extra, extra_fields(msg, DELTA_FIELDS))
+        for part in getattr(msg, "tool_calls", None) or []:
+          reply.add_call(part)
+        return
       stream = await client.chat.completions.create(
-          model=MODEL,
-          messages=marked(messages),
-          tools=self.tools,
-          tool_choice=tool_choice,
+          **req,
           stream=True,
           stream_options={"include_usage": True},
-          **self.effort,
-          **{self.token_limit: self.max_output},
       )
       async for chunk in stream:
         reply.usage = chunk.usage or reply.usage
@@ -1527,7 +1773,7 @@ class Agent:
     if reply.usage is None:
       self.prompt_tokens = self.estimate_prompt_tokens()
       return
-    self.prompt_tokens = reply.usage.prompt_tokens or 0
+    self.prompt_tokens = getattr(reply.usage, "prompt_tokens", None) or 0
     await self.report(reply)
 
   async def report(self, reply: Reply) -> None:
@@ -1541,7 +1787,7 @@ class Agent:
       return
     cached = (
         getattr(
-            getattr(usage, "prompt_tokens_details", None), "cached_tokens", 0
+            getattr(usage, "prompt_tokens_details", None), "cached_tokens", None
         )
         or 0
     )
@@ -1549,12 +1795,12 @@ class Agent:
         getattr(
             getattr(usage, "completion_tokens_details", None),
             "reasoning_tokens",
-            0,
+            None,
         )
         or 0
     )
-    prompt = usage.prompt_tokens or 0
-    completion = usage.completion_tokens or 0
+    prompt = getattr(usage, "prompt_tokens", None) or 0
+    completion = getattr(usage, "completion_tokens", None) or 0
     if reasoning:
       await self.session.log(
           f"usage: prompt={prompt} completion={completion} cached={cached}"
