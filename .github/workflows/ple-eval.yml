@@ -28,6 +28,11 @@ on:
         type: boolean
         required: false
         default: false
+      ablation_flags:
+        description: "Optional KEY=VALUE overrides injected into submission.yaml env (e.g. ENABLE_VERIFY_GATE=0,MAX_REPAIR_ROUNDS=1)"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -86,15 +91,55 @@ jobs:
           echo "Configured env keys (values hidden):"
           cut -d= -f1 "$ENV_FILE"
 
+      - name: Prepare entry directory (apply optional ablation_flags)
+        id: entry
+        env:
+          ABLATION_FLAGS: ${{ inputs.ablation_flags }}
+        run: |
+          if [ -z "${ABLATION_FLAGS// /}" ]; then
+            echo "dir=$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ENTRY_DIR="$RUNNER_TEMP/entry"
+          rm -rf "$ENTRY_DIR"
+          mkdir -p "$ENTRY_DIR"
+          cp -a "$GITHUB_WORKSPACE"/. "$ENTRY_DIR"/
+          rm -rf "$ENTRY_DIR/.git"
+          uv run --directory /tmp/ple python - "$ENTRY_DIR/submission.yaml" "$ABLATION_FLAGS" <<'PY'
+          import re, sys, yaml
+          path, raw = sys.argv[1], sys.argv[2]
+          with open(path, "r", encoding="utf-8") as f:
+              data = yaml.safe_load(f) or {}
+          env = dict(data.get("env") or {})
+          for pair in raw.split(","):
+              pair = pair.strip()
+              if not pair:
+                  continue
+              if "=" not in pair:
+                  raise SystemExit(f"Invalid ablation flag (expected KEY=VALUE): {pair!r}")
+              k, v = pair.split("=", 1)
+              k, v = k.strip(), v.strip()
+              if not re.fullmatch(r"[A-Z][A-Z0-9_]*", k):
+                  raise SystemExit(f"Invalid ablation flag name: {k!r}")
+              env[k] = v
+              print(f"Applied env override: {k}={v}")
+          data["env"] = env
+          with open(path, "w", encoding="utf-8") as f:
+              yaml.safe_dump(data, f, sort_keys=False)
+          PY
+          echo "dir=$ENTRY_DIR" >> "$GITHUB_OUTPUT"
+
       - name: Run kit check
+        env:
+          ENTRY_DIR: ${{ steps.entry.outputs.dir }}
         run: |
           # Note: kit/check.py only forwards submission.yaml's env: block (plus MODEL_*/OPENAI_*) into
           # the serve container; NIM_MAX_RPM defaults safely in serve.py (10 RPM for nim profile).
-          uv run --directory /tmp/ple python -m kit check "$GITHUB_WORKSPACE" --env-file "$RUNNER_TEMP/ple.env"
+          uv run --directory /tmp/ple python -m kit check "$ENTRY_DIR" --env-file "$RUNNER_TEMP/ple.env"
 
-      - name: Clean up runtime env file
+      - name: Clean up runtime env file and temp entry
         if: always()
-        run: rm -f "$RUNNER_TEMP/ple.env"
+        run: rm -rf "$RUNNER_TEMP/ple.env" "$RUNNER_TEMP/entry"
 
   prepare-matrix:
     name: Prepare Task Batches
@@ -223,13 +268,53 @@ jobs:
           echo "Configured env keys (values hidden):"
           cut -d= -f1 "$ENV_FILE"
 
+      - name: Prepare entry directory (apply optional ablation_flags)
+        id: entry
+        env:
+          ABLATION_FLAGS: ${{ inputs.ablation_flags }}
+        run: |
+          if [ -z "${ABLATION_FLAGS// /}" ]; then
+            echo "dir=$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          ENTRY_DIR="$RUNNER_TEMP/entry"
+          rm -rf "$ENTRY_DIR"
+          mkdir -p "$ENTRY_DIR"
+          cp -a "$GITHUB_WORKSPACE"/. "$ENTRY_DIR"/
+          rm -rf "$ENTRY_DIR/.git"
+          uv run --directory /tmp/ple python - "$ENTRY_DIR/submission.yaml" "$ABLATION_FLAGS" <<'PY'
+          import re, sys, yaml
+          path, raw = sys.argv[1], sys.argv[2]
+          with open(path, "r", encoding="utf-8") as f:
+              data = yaml.safe_load(f) or {}
+          env = dict(data.get("env") or {})
+          for pair in raw.split(","):
+              pair = pair.strip()
+              if not pair:
+                  continue
+              if "=" not in pair:
+                  raise SystemExit(f"Invalid ablation flag (expected KEY=VALUE): {pair!r}")
+              k, v = pair.split("=", 1)
+              k, v = k.strip(), v.strip()
+              if not re.fullmatch(r"[A-Z][A-Z0-9_]*", k):
+                  raise SystemExit(f"Invalid ablation flag name: {k!r}")
+              env[k] = v
+              print(f"Applied env override: {k}={v}")
+          data["env"] = env
+          with open(path, "w", encoding="utf-8") as f:
+              yaml.safe_dump(data, f, sort_keys=False)
+          PY
+          echo "dir=$ENTRY_DIR" >> "$GITHUB_OUTPUT"
+
       - name: Run eval/run.py per task (with per-task Docker & cache cleanup)
         env:
           BATCH_TASKS: ${{ matrix.tasks }}
           TRIALS: ${{ inputs.trials }}
+          ENTRY_DIR: ${{ steps.entry.outputs.dir }}
         run: |
           # Note: custom host env vars are NOT forwarded into the serve container by kit/eval;
           # serve.py bakes in safe default NIM_MAX_RPM=10 so 4 parallel batches stay <= 40 RPM.
+          # ablation_flags are merged into $ENTRY_DIR/submission.yaml env: above.
           # When JUDGE_BASE_URL/JUDGE_API_KEY are unset, eval/run.py falls back to our NIM endpoint.
           rm -rf "$RUNNER_TEMP/run-out"
           mkdir -p "$RUNNER_TEMP/run-out"
@@ -238,7 +323,7 @@ jobs:
           for TID in "${TASK_LIST[@]}"; do
             [ -n "$TID" ] || continue
             echo "=== Running task: $TID ==="
-            if ! uv run --directory /tmp/ple python eval/run.py "$GITHUB_WORKSPACE" \
+            if ! uv run --directory /tmp/ple python eval/run.py "$ENTRY_DIR" \
               --tasks "$TID" \
               --trials "$TRIALS" \
               --out "$RUNNER_TEMP/run-out/$TID" \
@@ -269,9 +354,9 @@ jobs:
             ${{ runner.temp }}/run-out/*/export.json
             ${{ runner.temp }}/run-out/*/results.json
 
-      - name: Clean up runtime env file
+      - name: Clean up runtime env file and temp entry
         if: always()
-        run: rm -f "$RUNNER_TEMP/ple.env"
+        run: rm -rf "$RUNNER_TEMP/ple.env" "$RUNNER_TEMP/entry"
 
   merge-and-check:
     name: Merge & Validate Artifacts

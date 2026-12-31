@@ -21,19 +21,23 @@ provides a complete answer without calling a tool. That answer becomes the final
 message. Calls go to the Chat Completions API, or to the Responses API for
 OpenAI's GPT-6 models (`RESPONSES_MODELS`).
 
-Optional environment variables: `HARNESS_MODEL_PROFILE` (`auto` | `nim` |
-`gemini-hydrogen`), `MAX_OUTPUT_TOKENS` (or `MAX_TOKENS`, default `32768`),
-`COMPACT_AT_TOKENS` (default `150000`), `REASONING_EFFORT` (default `max` for
-Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models; clamped to
-`{low, medium, high, xhigh}` for Gemini 4 models so `minimal` is never sent),
-`NIM_MAX_RPM` (default `10` for `nim`, `0` otherwise), `NIM_ENABLE_THINKING`
-(default `1`), `NIM_FORCE_NONEMPTY_CONTENT` (default `1`),
-`NIM_SEND_REASONING_EFFORT` (default `0`), and `STREAM_RESPONSES` (default
-`1`).
+Optional environment variables:
+- Model/provider: `HARNESS_MODEL_PROFILE` (`auto` | `nim` | `gemini-hydrogen`),
+  `MAX_OUTPUT_TOKENS` (or `MAX_TOKENS`, default `32768`), `COMPACT_AT_TOKENS`
+  (default `150000`), `REASONING_EFFORT` (clamped to `{low, medium, high, xhigh}`
+  for Gemini 4 models so `minimal` is never sent), `NIM_MAX_RPM` (default `10`
+  for `nim`, `0` otherwise), `NIM_ENABLE_THINKING` (default `1`),
+  `NIM_FORCE_NONEMPTY_CONTENT` (default `1`), `NIM_SEND_REASONING_EFFORT`
+  (default `0`), `STREAM_RESPONSES` (default `1`).
+- Modular `v1` flags (all default `"1"`, set `"0"` for ablations):
+  `ENABLE_INVENTORY`, `ENABLE_DOC_TOOLS`, `ENABLE_MCP_FILTER`,
+  `ENABLE_VERIFY_GATE`, `MAX_REPAIR_ROUNDS` (default `2`),
+  `MCP_FILTER_THRESHOLD` (default `40`), `TOOL_RESULT_CHARS` (default `15000`).
 """
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import datetime
 import email.utils
@@ -42,6 +46,7 @@ import os
 import posixpath
 import random
 import re
+import shlex
 import sys
 import time
 import types
@@ -56,6 +61,16 @@ def _env_bool(name: str, default: bool) -> bool:
   if raw is None or raw.strip() == "":
     return default
   return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _env_int(name: str, default: int, minimum: int = 0) -> int:
+  raw = os.environ.get(name)
+  if raw is None or raw.strip() == "":
+    return default
+  try:
+    return max(minimum, int(raw.strip()))
+  except ValueError:
+    return default
 
 
 def detect_profile(
@@ -232,9 +247,17 @@ RESPONSES_ONLY = re.compile(
 # (marked()); other models cache on their own.
 CACHE_MARK = PROFILE == "default" and "claude" in MODEL.lower()
 COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "150000"))
-TOOL_RESULT_CHARS = 30_000
+TOOL_RESULT_CHARS = _env_int("TOOL_RESULT_CHARS", 15_000, minimum=1000)
+# Directory inside the serve bundle and task container for offline helper CLIs.
+LOCAL_TOOLS_DIR = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "tools"
+)
+CONTAINER_TOOLS_DIR = "/tmp/ple_tools"
+DOC_TOOL_FILES = ("pdf_extract.py", "pdf_crop.py", "xlsx_audit.py")
 # MCP tools are offered as functions up to this many characters of JSON in all
 DIRECT_MCP_CHARS = 40_000
+# When ENABLE_MCP_FILTER=1, switch to lazy meta-tools above this tool count
+DEFAULT_MCP_FILTER_THRESHOLD = 40
 # functions one request may offer (OpenAI's limit), the built-in four included
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
@@ -302,36 +325,46 @@ client = openai.AsyncOpenAI(
     timeout=900,
 )
 
-SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
-starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+SYSTEM = """You are an expert physical-engineering assistant working inside an offline Linux task container. Your built-in tools act inside the container: `bash`, `read_file`, `write_file`, and `edit_file`. The container has NO internet access: never run `pip install`, `apt-get`, `curl`, or `wget` to fetch packages or external docs.
 
-How to work:
-- Read the whole task, then look at the files you were given before choosing an approach.
-- Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
-- When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
-- Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
-improve it.
-- Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
-container, so they are real files of that format.
-- Before you finish, open every deliverable again and check that it is complete and readable.
-- You have about {minutes} minutes in total; the time left is shown after the results of your tools.
-
-When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
-and the key results. That answer is graded together with your files."""
+## Working Discipline
+1. **Read the entire task and workspace manifest first.** Before designing a solution, inspect the full task specification and the Phase 0 workspace manifest (file paths, sizes, PDF page counts, spreadsheet sheet names/headers, IFC/DXF/DWG counts, and `SUPERSEDED`/`archive`/`preliminary`/`draft` markers). Always verify which revision governs when multiple versions exist.
+2. **Never call `read_file` on binary or huge CAD/BIM files.** For `.pdf`, `.docx`, `.xlsx`, `.xlsm`, `.pptx`, `.zip`, `.dwg`, images, `.ifc`, or `.dxf`, use Python scripts or the offline helper CLIs staged under `/tmp/ple_tools/`:
+   - `python3 /tmp/ple_tools/pdf_extract.py <file.pdf> [--pages 1-5,8] [--tables] [--out <txt>]` — extract exact embedded text and tables by page range. Always prefer text/table extraction before assuming a page is unreadable.
+   - `python3 /tmp/ple_tools/pdf_crop.py <file.pdf> --page N [--bbox x0,y0,x1,y1] [--dpi 300] --out <crop.png>` — render a high-DPI PNG crop of a drawing detail or small-font schedule.
+   - `python3 /tmp/ple_tools/xlsx_audit.py <workbook.xlsx> [--json] [--check-empty]` — audit sheets, live formulas vs static values, cached values, and formula errors (`#REF!`, `#VALUE!`, `#NAME?`, `#DIV/0!`, `#N/A`, `#NUM!`, `NaN`).
+3. **Script-first execution.** Write modular `.py` files with `write_file` (which syntax-checks them via `ast.parse`) and run them via `bash`. Avoid giant multi-page `python3 - <<'EOF'` heredocs — they are brittle and waste turns on syntax/quoting mistakes. If a tool output is spilled to `/tmp/ple_spill_*.txt`, inspect only the relevant slice with `head`, `tail`, `rg`, or Python.
+4. **Live engineering math and units.** Compute every number in code rather than mentally. Track units explicitly (imperial vs SI: ft/in/mm/m, psf/kPa/MPa, kip/kN, ksi/psi, kW/MW/kVA, dB/dBA, GPM/Lps, CFM/m3s, BTU/hr, USD) and check every hard threshold, setback, safety factor, load combination, code clause, and spec priority stated in the prompt and governing documents.
+5. **Real deliverables with live spreadsheet formulas.**
+   - Write each requested deliverable exactly where, under the name, and in the format the prompt specifies.
+   - Produce office/CAD/BIM deliverables (`.xlsx`, `.docx`, `.pdf`, `.pptx`, `.ifc`, `.dxf`) with Python libraries available in the container so they are valid files.
+   - In Excel workbooks (`.xlsx`/`.xlsm`), use **live Excel formulas (`=...`)** for derived/calculated cells instead of hardcoding computed values. When LibreOffice (`soffice`) is available, recalculate formulas (`soffice --headless --convert-to xlsx`) so cached values are populated cleanly, then run `xlsx_audit.py` to confirm zero formula errors and non-zero live formulas.
+   - In `.ifc` deliverables, validate header/trailer (`ISO-10303-21;` ... `END-ISO-10303-21;`), schema version, required entities, and spatial/numeric constraints.
+   - In `.json`/`.csv`/`.md`/`.txt` deliverables, verify strict syntax, column headers, units, dates, and zero leftover `TBD`/`TODO`/`INSERT HERE` placeholders.
+6. **Verify honestly against every requirement before finishing.** Never declare success based on intuition or assumptions. Re-open every output file, run deterministic checks against the prompt's constraints (including any tests or hard gates mentioned in the task), check that the final `bash` check exited `0`, and fix real defects before responding. Note any remaining limitation candidly rather than claiming unverified passes.
+7. **Final answer format.** When all work is verified, answer without calling a tool: give a concise summary naming the exact path of every deliverable file, the key quantitative results (with units), and the verification checks performed.{mcp}"""
 
 MCP_DIRECT = """
 
-The task also offers its own tools (the functions named <server>__<tool>)."""
+## Task MCP Tools
+This task exposes its own MCP tools directly as functions named `<server>__<tool>`."""
 
 MCP_CATALOG = """
 
-The task also offers its own tools, listed below by server. Call mcp_find to see a tool's parameters, then mcp_call \
-to run it.
+## Task MCP Tools
+This task exposes its own MCP tools, listed below by server. Call `mcp_find` to inspect a tool's parameters, then `mcp_call` to invoke it.
+{catalog}"""
+
+MCP_FILTERED_CATALOG = """
+
+## Task MCP Tools (Lazy Discovery)
+This task exposes a large set of MCP tools across the servers listed below. Use `mcp_search` (paginated search by keyword and/or server name) to find relevant tool names, `mcp_describe` to fetch the exact JSON parameter schema for specific tool name(s), and `mcp_call` to invoke a tool.
 {catalog}"""
 
 SUMMARY_PROMPT = """The conversation is getting long, so the earlier turns will be removed. Write notes that let you \
-continue without them: what the task requires, what you found in the files, every file you created or changed (with \
-its path and state), the numbers and decisions so far, and what remains to do. Be specific."""
+continue without them: what the task requires, what you found in the files (including governing vs superseded revisions), \
+every file you created or changed (with its path and verification state), the exact numbers, units, and decisions so far, \
+and what remains to do. Be specific."""
 
 
 def tool(
@@ -428,6 +461,470 @@ MCP_TOOLS = [
         arguments={"type": "object"},
     ),
 ]
+MCP_FILTERED_TOOLS = [
+    tool(
+        "mcp_search",
+        "Search or browse the task's MCP tools with pagination. Returns compact"
+        " tool names and short descriptions; call mcp_describe next for full"
+        " parameter schemas.",
+        [],
+        query={
+            "type": "string",
+            "description": (
+                "Optional tool name or keyword query. Leave empty to list"
+                " tools."
+            ),
+        },
+        server={
+            "type": "string",
+            "description": "Optional MCP server name filter.",
+        },
+        offset={
+            "type": "integer",
+            "description": "0-based pagination offset (default 0).",
+        },
+        limit={
+            "type": "integer",
+            "description": "Maximum results to return (default 15, max 40).",
+        },
+    ),
+    tool(
+        "mcp_describe",
+        "Return full descriptions and JSON parameter schemas for one or more"
+        " MCP tool names.",
+        ["names"],
+        names={
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Exact MCP tool name(s) returned by mcp_search.",
+        },
+    ),
+    tool(
+        "mcp_call",
+        "Run one of the task's own MCP tools.",
+        ["tool", "arguments"],
+        tool={"type": "string", "description": "The tool's name as listed."},
+        arguments={"type": "object"},
+    ),
+]
+
+BINARY_EXTENSIONS = frozenset({
+    ".pdf",
+    ".docx",
+    ".doc",
+    ".xlsx",
+    ".xlsm",
+    ".xls",
+    ".pptx",
+    ".ppt",
+    ".dwg",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".7z",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".webp",
+    ".gif",
+    ".tif",
+    ".tiff",
+    ".bmp",
+    ".db",
+    ".sqlite",
+    ".sqlite3",
+    ".bin",
+    ".parquet",
+    ".feather",
+    ".pkl",
+    ".pickle",
+    ".pyc",
+    ".so",
+    ".whl",
+})
+CAD_TEXT_EXTENSIONS = frozenset({".ifc", ".dxf"})
+HEREDOC_MARKERS = frozenset({"EOF", "END", "PY", "PYTHON", "HEREDOC", "SCRIPT"})
+
+# Phase 0 workspace manifest script run inside the offline task container.
+# Pure stdlib with opportunistic parser imports so it never fails or hangs.
+INVENTORY_SCRIPT = r"""
+import csv, hashlib, importlib.util, os, posixpath, re, shutil, sys, zipfile
+import xml.etree.ElementTree as ET
+
+ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.getcwd())
+SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv", ".cache", ".pytest_cache"}
+FLAG_RE = re.compile(r"(supersed|archive|obsolete|preliminar|draft|backup|old[_-]|rev[_\s-]*0\b)", re.I)
+MAX_FILES = 400
+MAX_HASH_BYTES = 50 * 1024 * 1024
+
+def sha12(path, size):
+    if size > MAX_HASH_BYTES:
+        return "skip>50MB"
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()[:12]
+    except Exception:
+        return "err"
+
+def pdf_pages(path):
+    try:
+        import pymupdf
+        d = pymupdf.open(path)
+        n = len(d)
+        d.close()
+        return n
+    except Exception:
+        pass
+    try:
+        from pypdf import PdfReader
+        return len(PdfReader(path).pages)
+    except Exception:
+        pass
+    try:
+        with open(path, "rb") as f:
+            data = f.read(8 * 1024 * 1024)
+        return len(re.findall(rb"/Type\s*/Page\b", data))
+    except Exception:
+        return None
+
+def xlsx_info(path):
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        parts = []
+        for s in wb.sheetnames[:12]:
+            ws = wb[s]
+            hdr = []
+            for row in ws.iter_rows(max_row=2, values_only=True):
+                vals = [str(v)[:28] for v in row if v is not None]
+                if vals:
+                    hdr = vals[:8]
+                    break
+            parts.append(f"{s}({','.join(hdr)})" if hdr else s)
+        extra = f"+{len(wb.sheetnames)-12}" if len(wb.sheetnames) > 12 else ""
+        wb.close()
+        return "; ".join(parts) + extra
+    except Exception:
+        pass
+    try:
+        with zipfile.ZipFile(path) as zf:
+            if "xl/workbook.xml" in zf.namelist():
+                root = ET.fromstring(zf.read("xl/workbook.xml"))
+                names = [el.attrib.get("name", "?") for el in root.iter() if el.tag.endswith("}sheet") or el.tag == "sheet"]
+                return ", ".join(names[:12]) + (f"+{len(names)-12}" if len(names) > 12 else "")
+    except Exception:
+        return None
+    return None
+
+def csv_info(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            first = f.readline()
+            rows = 1
+            for _ in f:
+                rows += 1
+                if rows >= 200000:
+                    break
+        hdr = [c.strip()[:28] for c in next(csv.reader([first]))[:10]] if first else []
+        return f"rows~{rows}, cols={hdr}"
+    except Exception:
+        return None
+
+def line_count_quick(path):
+    try:
+        with open(path, "rb") as f:
+            return sum(buf.count(b"\n") for buf in iter(lambda: f.read(1 << 20), b""))
+    except Exception:
+        return None
+
+files = []
+ext_counts = {}
+flagged = []
+for dirpath, dirnames, filenames in os.walk(ROOT):
+    dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+    for fn in sorted(filenames):
+        full = os.path.join(dirpath, fn)
+        rel = os.path.relpath(full, ROOT)
+        if os.path.islink(full):
+            continue
+        try:
+            st = os.stat(full)
+        except OSError:
+            continue
+        ext = os.path.splitext(fn)[1].lower() or "(noext)"
+        ext_counts[ext] = ext_counts.get(ext, 0) + 1
+        if FLAG_RE.search(rel):
+            flagged.append(rel)
+        files.append((rel, st.st_size, ext, full))
+
+print(f"## Phase 0 Deterministic Workspace Manifest (root={ROOT})")
+print(f"Total files: {len(files)} | By type: " + ", ".join(f"{k}:{v}" for k, v in sorted(ext_counts.items(), key=lambda x: (-x[1], x[0]))[:18]))
+cad_counts = {k: ext_counts[k] for k in (".ifc", ".dxf", ".dwg", ".rvt", ".step", ".stp") if k in ext_counts}
+print("CAD/BIM presence: " + (", ".join(f"{k}={v}" for k, v in sorted(cad_counts.items())) if cad_counts else "none"))
+if flagged:
+    print("REVISION/ARCHIVE FLAGS (verify governing revision!):")
+    for fp in flagged[:25]:
+        print(f"  ! {fp}")
+    if len(flagged) > 25:
+        print(f"  ... +{len(flagged)-25} more flagged")
+
+print("\nFiles (path | bytes | sha256[:12] | metadata):")
+for rel, sz, ext, full in files[:MAX_FILES]:
+    meta = []
+    if ext == ".pdf":
+        p = pdf_pages(full)
+        if p is not None:
+            meta.append(f"pages={p}")
+    elif ext in (".xlsx", ".xlsm"):
+        xi = xlsx_info(full)
+        if xi:
+            meta.append(f"sheets=[{xi}]")
+    elif ext in (".csv", ".tsv"):
+        ci = csv_info(full)
+        if ci:
+            meta.append(ci)
+    elif ext in (".ifc", ".dxf"):
+        lc = line_count_quick(full)
+        if lc is not None:
+            meta.append(f"CAD/BIM lines={lc}")
+    elif ext == ".zip":
+        try:
+            with zipfile.ZipFile(full) as zf:
+                meta.append(f"members={len(zf.namelist())}")
+        except Exception:
+            pass
+    if FLAG_RE.search(rel):
+        meta.append("FLAG:revision/archive")
+    h = sha12(full, sz)
+    extra = f" | {'; '.join(meta)}" if meta else ""
+    print(f"- {rel} | {sz} B | {h}{extra}")
+if len(files) > MAX_FILES:
+    print(f"... ({len(files) - MAX_FILES} additional files omitted; inspect with find/ls)")
+
+pkgs = ["numpy", "scipy", "pandas", "openpyxl", "pymupdf", "fitz", "pdfplumber", "pypdf", "docx", "pptx", "ifcopenshell", "ezdxf", "matplotlib", "PIL", "cv2", "pytesseract", "shapely", "geopandas", "trimesh", "sympy", "pint", "yaml", "lxml"]
+avail_pkgs = [p for p in pkgs if importlib.util.find_spec(p) is not None]
+clis = ["libreoffice", "soffice", "pdftotext", "pdftoppm", "tesseract", "gs", "pandoc", "unzip", "rg"]
+avail_clis = [c for c in clis if shutil.which(c) is not None]
+print("\nOffline Environment Probe (NO INTERNET — do NOT run pip install or apt-get):")
+print("- Python:", sys.version.split()[0], "| Packages:", ", ".join(avail_pkgs) or "(stdlib only)")
+print("- CLIs:", ", ".join(avail_clis) or "(none detected)")
+"""
+
+
+def extract_output_candidates(instruction: str) -> list[str]:
+  """Extracts explicit deliverable file paths/names mentioned in `instruction`."""
+  if not instruction:
+    return []
+  ext_pat = (
+      r"(?:xlsx|xlsm|xls|pdf|docx|pptx|csv|tsv|json|md|txt|ifc|dxf|zip|html|png)"
+  )
+  candidates: list[str] = []
+  seen: set[str] = set()
+  # Absolute paths (e.g. /app/output/report.md)
+  for m in re.finditer(rf"(?<![\w/.-])(/[A-Za-z0-9_./-]+\.{ext_pat})\b", instruction, re.I):
+    p = m.group(1).rstrip(".,;:)'\"")
+    if p not in seen and not p.startswith("/tmp/ple_"):
+      seen.add(p)
+      candidates.append(p)
+  # Relative paths or filenames in backticks / explicit deliverable phrases
+  for m in re.finditer(
+      rf"`([A-Za-z0-9_./-]+\.{ext_pat})`", instruction, re.I
+  ):
+    p = m.group(1).strip()
+    if p not in seen and not p.startswith(("http", "www.", "/")):
+      seen.add(p)
+      candidates.append(p)
+  return candidates[:25]
+
+
+def extract_prompt_units(instruction: str) -> list[str]:
+  """Extracts distinct engineering unit tokens referenced in `instruction`."""
+  if not instruction:
+    return []
+  unit_re = re.compile(
+      r"\b(kW|MW|kVA|MVA|kV|psf|ksi|psi|kPa|MPa|kip|kips|kN|dBA|dB|GPM|CFM|BTU)\b"
+  )
+  seen: list[str] = []
+  for m in unit_re.finditer(instruction):
+    u = m.group(1)
+    if u not in seen:
+      seen.append(u)
+  return seen[:12]
+
+
+VERIFY_SCRIPT = r"""
+import ast, csv, json, os, re, subprocess, sys, zipfile
+
+payload = json.loads(sys.argv[1])
+root = payload["root"]
+candidates = payload.get("candidates", [])
+units = payload.get("units", [])
+tools_dir = payload.get("tools_dir", "/tmp/ple_tools")
+xlsx_audit_py = os.path.join(tools_dir, "xlsx_audit.py")
+
+issues = []
+warnings = []
+checked = []
+seen = set()
+
+def resolve(p):
+    return p if os.path.isabs(p) else os.path.join(root, p)
+
+for raw in candidates:
+    full = resolve(raw)
+    if full in seen:
+        continue
+    seen.add(full)
+    # Only flag missing if it looks like an explicit path or deliverable filename;
+    # keep input filenames that already exist harmlessly checked.
+    if not os.path.exists(full):
+        if raw.startswith("/") or "/" in raw:
+            # Check under root/output or case-insensitive basename as fallback info
+            issues.append(f"MISSING deliverable path referenced in prompt: {raw}")
+        continue
+    if os.path.isdir(full):
+        continue
+    size = os.path.getsize(full)
+    ext = os.path.splitext(full)[1].lower()
+    checked.append(f"{raw} ({size} B)")
+    if size == 0:
+        issues.append(f"EMPTY file (0 bytes): {raw}")
+        continue
+    if ext in (".xlsx", ".xlsm"):
+        if os.path.isfile(xlsx_audit_py):
+            proc = subprocess.run(
+                [sys.executable, xlsx_audit_py, full, "--json"],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+            if proc.returncode in (0, 2) and proc.stdout.strip():
+                try:
+                    rep = json.loads(proc.stdout)
+                    if rep.get("total_errors", 0) > 0:
+                        issues.append(
+                            f"XLSX formula/value errors in {raw}: {rep['total_errors']} error(s)"
+                        )
+                    for w in rep.get("warnings") or []:
+                        warnings.append(f"{raw}: {w}")
+                except Exception as exc:
+                    warnings.append(f"Could not parse xlsx_audit JSON for {raw}: {exc}")
+            elif proc.returncode != 0:
+                issues.append(f"XLSX audit failed for {raw}: {proc.stderr.strip()[:200]}")
+        elif not zipfile.is_zipfile(full):
+            issues.append(f"CORRUPT .xlsx (not a valid zip): {raw}")
+    elif ext == ".json":
+        try:
+            with open(full, "r", encoding="utf-8") as f:
+                json.load(f)
+        except Exception as exc:
+            issues.append(f"INVALID JSON in {raw}: {exc}")
+    elif ext == ".csv":
+        try:
+            with open(full, "r", encoding="utf-8", errors="replace") as f:
+                rows = list(csv.reader(f))
+            if len(rows) < 1 or not any(rows[0]):
+                issues.append(f"INVALID/EMPTY CSV header in {raw}")
+        except Exception as exc:
+            issues.append(f"INVALID CSV in {raw}: {exc}")
+    elif ext == ".py":
+        try:
+            with open(full, "r", encoding="utf-8") as f:
+                ast.parse(f.read(), filename=raw)
+        except SyntaxError as exc:
+            issues.append(f"SYNTAX ERROR in {raw} line {exc.lineno}: {exc.msg}")
+    elif ext == ".ifc":
+        try:
+            with open(full, "r", encoding="utf-8", errors="replace") as f:
+                head = f.read(256)
+                f.seek(max(0, size - 256))
+                tail = f.read(256)
+            if "ISO-10303-21;" not in head:
+                issues.append(f"INVALID IFC header in {raw} (missing ISO-10303-21;)")
+            if "END-ISO-10303-21;" not in tail:
+                issues.append(f"INVALID IFC trailer in {raw} (missing END-ISO-10303-21;)")
+        except Exception as exc:
+            issues.append(f"IFC read error for {raw}: {exc}")
+    elif ext == ".zip":
+        try:
+            with zipfile.ZipFile(full, "r") as zf:
+                names = zf.namelist()
+                if not names:
+                    issues.append(f"EMPTY zip archive: {raw}")
+                bad = zf.testzip()
+                if bad is not None:
+                    issues.append(f"CORRUPT zip member {bad} in {raw}")
+        except Exception as exc:
+            issues.append(f"INVALID zip {raw}: {exc}")
+    elif ext in (".md", ".txt"):
+        try:
+            with open(full, "r", encoding="utf-8") as f:
+                text = f.read()
+            if not text.strip():
+                issues.append(f"WHITESPACE-ONLY text file: {raw}")
+            elif re.search(r"\b(INSERT HERE|PLACEHOLDER|TBD)\b", text):
+                warnings.append(f"{raw}: contains placeholder/TBD marker(s)")
+        except UnicodeDecodeError as exc:
+            issues.append(f"NON-UTF8 text in {raw}: {exc}")
+
+if units and not checked:
+    warnings.append(
+        "Prompt references engineering units (" + ", ".join(units[:8])
+        + ") but no referenced output file was verified in workspace."
+    )
+
+print(json.dumps({"checked": checked, "issues": issues, "warnings": warnings}))
+"""
+
+
+def format_binary_hint(path: str, data: bytes, doc_tools_enabled: bool) -> str | None:
+  """Returns a compact metadata/parser hint for binary or large CAD/BIM files."""
+  ext = posixpath.splitext(path)[1].lower()
+  size = len(data)
+  magic = data[:8]
+  is_null_bin = b"\0" in data[:8192]
+  if ext in CAD_TEXT_EXTENSIONS and not is_null_bin:
+    if size <= TOOL_RESULT_CHARS:
+      return None
+    lines = data.decode("utf-8", "replace").splitlines()
+    head = "\n".join(lines[:12])
+    tail = "\n".join(lines[-4:])
+    return (
+        f"{path} is a large CAD/BIM text file ({ext}, {size} bytes,"
+        f" {len(lines)} lines). Use Python (`ifcopenshell`/`ezdxf`/regex) to"
+        f" inspect it instead of loading raw text.\n--- head ---\n{head}\n"
+        f"--- tail ---\n{tail}"
+    )
+  if ext not in BINARY_EXTENSIONS and not is_null_bin:
+    return None
+  label = ext or "binary"
+  if magic.startswith(b"%PDF"):
+    hint = (
+        f"python3 {CONTAINER_TOOLS_DIR}/pdf_extract.py {shlex.quote(path)} --pages 1-5"
+        f" --tables  (or pdf_crop.py for drawings)"
+        if doc_tools_enabled
+        else "use python3 with pymupdf/pdfplumber/pypdf"
+    )
+    pages_est = len(re.findall(rb"/Type\s*/Page\b", data[:8 * 1024 * 1024]))
+    extra = f", ~{pages_est} page(s)" if pages_est else ""
+    return f"{path} is a PDF binary file ({size} bytes{extra}). Do NOT use read_file on PDFs; run: {hint}"
+  if ext in (".xlsx", ".xlsm", ".xls"):
+    hint = (
+        f"python3 {CONTAINER_TOOLS_DIR}/xlsx_audit.py {shlex.quote(path)}  (or python3"
+        " openpyxl/pandas)"
+        if doc_tools_enabled
+        else "use python3 with openpyxl or pandas"
+    )
+    return f"{path} is an Excel binary file ({size} bytes). Do NOT use read_file on spreadsheets; run: {hint}"
+  if ext in (".docx", ".pptx"):
+    return f"{path} is an Office binary file ({label}, {size} bytes). Inspect it with python3 (python-docx / python-pptx / zipfile)."
+  if magic.startswith(b"PK\x03\x04") or ext == ".zip":
+    return f"{path} is a ZIP-based binary file ({label}, {size} bytes). Inspect it with bash (`unzip -l {shlex.quote(path)}` or python3 zipfile)."
+  return f"{path} is a binary file ({label}, {size} bytes); inspect it with bash (python3, unzip -l, ...)."
 
 
 def clip(text: str, limit: int = TOOL_RESULT_CHARS) -> str:
@@ -1005,6 +1502,22 @@ class Agent:
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
+    # Modular v1 feature flags (read at init so tests/ablations can toggle cleanly)
+    self.enable_inventory = _env_bool("ENABLE_INVENTORY", True)
+    self.enable_doc_tools = _env_bool("ENABLE_DOC_TOOLS", True)
+    self.enable_mcp_filter = _env_bool("ENABLE_MCP_FILTER", True)
+    self.mcp_filter_threshold = _env_int(
+        "MCP_FILTER_THRESHOLD", DEFAULT_MCP_FILTER_THRESHOLD, minimum=1
+    )
+    self.enable_verify_gate = _env_bool("ENABLE_VERIFY_GATE", True)
+    self.max_repair_rounds = _env_int("MAX_REPAIR_ROUNDS", 2, minimum=0)
+    self.tool_result_chars = _env_int("TOOL_RESULT_CHARS", 15_000, minimum=1000)
+    self.repair_round = 0
+    self.last_exec_failed = False
+    self.last_exec_snippet = ""
+    self._spill_idx = 0
+    self.doc_tools_staged = False
+    self.mcp_filtered = False
     # Each call asks for output_limit(): output_ceiling (MAX_OUTPUT_TOKENS,
     # lowered by shrink_output when the endpoint refuses that many), or less
     # when the context window has less room beside the prompt.
@@ -1034,6 +1547,48 @@ class Agent:
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
 
+  async def stage_doc_tools(self) -> list[str]:
+    """Stages offline PDF/XLSX CLI helpers into `/tmp/ple_tools/` in task container."""
+    if not self.enable_doc_tools:
+      return []
+    staged: list[str] = []
+    for fname in DOC_TOOL_FILES:
+      local_path = os.path.join(LOCAL_TOOLS_DIR, fname)
+      if not os.path.isfile(local_path):
+        await self.session.log(f"doc_tools: missing local helper {local_path}")
+        continue
+      try:
+        with open(local_path, "r", encoding="utf-8") as fh:
+          content = fh.read()
+        target = posixpath.join(CONTAINER_TOOLS_DIR, fname)
+        await self.session.write_file(target, content)
+        staged.append(target)
+      except (OSError, taskbridge.TaskError) as exc:
+        await self.session.log(f"doc_tools: failed to stage {fname}: {exc}")
+    if staged:
+      self.doc_tools_staged = True
+      await self.session.log(f"doc_tools: staged {len(staged)} helper(s) to {CONTAINER_TOOLS_DIR}")
+    return staged
+
+  async def build_inventory(self) -> str:
+    """Runs the read-only Phase 0 workspace manifest probe in the task container."""
+    if not self.enable_inventory:
+      return ""
+    try:
+      script_path = "/tmp/ple_phase0_inventory.py"
+      await self.session.write_file(script_path, INVENTORY_SCRIPT)
+      res = await self.session.exec(
+          f"python3 {script_path} {shlex.quote(self.session.workdir)}", 60
+      )
+      if res.get("exit_code") == 0 and (res.get("output") or "").strip():
+        return clip(res["output"].strip(), max(self.tool_result_chars, 24_000))
+      await self.session.log(
+          f"inventory: exit={res.get('exit_code')} output={(res.get('output') or '')[:200]}"
+      )
+    except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+      await self.session.log(f"inventory: skipped ({exc})")
+    return ""
+
   async def run(self) -> str:
     """Runs the agent tool-calling loop until the task is complete.
 
@@ -1041,6 +1596,9 @@ class Agent:
       The final summary message produced by the agent.
     """
     mcp = await self.connect_mcp()
+    if self.enable_doc_tools:
+      await self.stage_doc_tools()
+    manifest = await self.build_inventory() if self.enable_inventory else ""
     left = self.session.time_left()
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
     # short task's time
@@ -1049,16 +1607,24 @@ class Agent:
         if left is None
         else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
     )
+    minutes_str = f"{int(left / 60)} minutes" if left else "unlimited time"
+    # Keep SYSTEM strictly static across sessions so implicit prefix caching
+    # (e.g. Gemini 4 Hydrogen) hits cleanly. Dynamic session context lives in
+    # the immutable first user block (preserved across compaction).
+    user_parts = [
+        self.session.instruction,
+        f"\n\n---\n## Session Context\n- Working directory: `{self.session.workdir}`\n- Time budget: ~{minutes_str} (remaining time is shown after tool outputs).",
+    ]
+    if self.doc_tools_staged:
+      user_parts.append(
+          f"- Offline helper CLIs staged at `{CONTAINER_TOOLS_DIR}/`: "
+          "`pdf_extract.py`, `pdf_crop.py`, `xlsx_audit.py`."
+      )
+    if manifest:
+      user_parts.append("\n\n" + manifest)
     self.messages = [
-        {
-            "role": "system",
-            "content": SYSTEM.format(
-                workdir=self.session.workdir,
-                mcp=mcp,
-                minutes=int(left / 60) if left else "unlimited",
-            ),
-        },
-        {"role": "user", "content": self.session.instruction},
+        {"role": "system", "content": SYSTEM.format(mcp=mcp)},
+        {"role": "user", "content": "".join(user_parts)},
     ]
     # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
@@ -1098,7 +1664,32 @@ class Agent:
               ),
           })
           continue
-        if visible(reply.text) or nudges >= 2:
+        if visible(reply.text):
+          can_verify = (
+              self.enable_verify_gate
+              and self.repair_round < self.max_repair_rounds
+              and (left is None or left > self.finish_margin + 60)
+          )
+          if can_verify:
+            feedback = await self.verify_deliverables()
+            if feedback:
+              self.repair_round += 1
+              nudges, head = 0, ""
+              await self.session.log(
+                  f"verify_gate: repair round {self.repair_round}/{self.max_repair_rounds}"
+              )
+              self.messages.append({
+                  "role": "user",
+                  "content": (
+                      f"[Pre-done Verifier Gate — repair round {self.repair_round}/{self.max_repair_rounds}]\n"
+                      f"{feedback}\n\n"
+                      "Fix every blocking issue above, re-run verification checks, "
+                      "and then provide your concise final summary."
+                  ),
+              })
+              continue
+          return text or self.session.final_message
+        if nudges >= 2:
           return text or self.session.final_message
         nudges += 1  # only consecutive empty turns end the run
         self.messages.append({
@@ -1129,6 +1720,50 @@ class Agent:
         self.messages[-1]["content"] += f"\n[{int(left // 60)} minutes left]"
       if self.prompt_tokens > self.compact_at():
         await self.compact()
+
+  async def verify_deliverables(self) -> str:
+    """Runs deterministic pre-`done` checks; returns repair feedback or empty string."""
+    issues: list[str] = []
+    warnings: list[str] = []
+    if self.last_exec_failed:
+      issues.append(
+          f"Your last bash command exited non-zero: {self.last_exec_snippet[:240]}"
+      )
+    candidates = extract_output_candidates(self.session.instruction)
+    units = extract_prompt_units(self.session.instruction)
+    if candidates or units:
+      try:
+        script_path = "/tmp/ple_verify_gate.py"
+        await self.session.write_file(script_path, VERIFY_SCRIPT)
+        payload = json.dumps({
+            "root": self.session.workdir,
+            "candidates": candidates,
+            "units": units,
+            "tools_dir": CONTAINER_TOOLS_DIR,
+        })
+        res = await self.session.exec(
+            f"python3 {script_path} {shlex.quote(payload)}", 90
+        )
+        if res.get("exit_code") == 0 and (res.get("output") or "").strip():
+          # Parse last JSON line in case a tool printed noise.
+          last_line = res["output"].strip().splitlines()[-1]
+          data = json.loads(last_line)
+          issues.extend(data.get("issues") or [])
+          warnings.extend(data.get("warnings") or [])
+      except (taskbridge.TaskError, ValueError, RuntimeError) as exc:
+        await self.session.log(f"verify_gate: script skipped ({exc})")
+    if not issues:
+      if warnings:
+        await self.session.log(
+            "verify_gate: passed with warnings: " + "; ".join(warnings[:5])
+        )
+      return ""
+    lines = ["Blocking issues found before finishing:"]
+    for item in issues[:12]:
+      lines.append(f"- [FAIL] {item}")
+    for w in warnings[:6]:
+      lines.append(f"- [WARN] {w}")
+    return "\n".join(lines)
 
   async def finish(self, why: str) -> str:
     """Prompts the model for a final summary without tools when time is up.
@@ -1165,9 +1800,10 @@ class Agent:
   async def connect_mcp(self) -> str:
     """Connects to the task's MCP servers and registers their tools.
 
-    Exposes a small set of MCP tools directly as OpenAI functions; for larger
-    tool sets, lists their names in the system prompt and exposes `mcp_find`
-    and `mcp_call`.
+    When `ENABLE_MCP_FILTER=1` and tool count exceeds `MCP_FILTER_THRESHOLD`
+    (or schema/count hits endpoint limits), exposes compact lazy discovery
+    meta-tools (`mcp_search`, `mcp_describe`, `mcp_call`) and puts only server
+    names + counts in the static prompt.
 
     Returns:
       The system-prompt section describing the available MCP tools.
@@ -1205,12 +1841,28 @@ class Agent:
         }
         for name, (_, t) in self.mcp.items()
     ]
-    if (
-        len(json.dumps(functions)) <= DIRECT_MCP_CHARS
-        and len(self.tools) + len(functions) <= MAX_TOOLS
-    ):
+    over_endpoint = (
+        len(json.dumps(functions)) > DIRECT_MCP_CHARS
+        or len(self.tools) + len(functions) > MAX_TOOLS
+    )
+    over_filter = (
+        self.enable_mcp_filter and len(self.mcp) > self.mcp_filter_threshold
+    )
+    if not over_endpoint and not over_filter:
       self.tools += functions
       return MCP_DIRECT
+    if self.enable_mcp_filter:
+      self.mcp_filtered = True
+      self.tools += MCP_FILTERED_TOOLS
+      counts: dict[str, int] = {}
+      for _, (server, _) in self.mcp.items():
+        counts[server.name] = counts.get(server.name, 0) + 1
+      summary = ", ".join(
+          f"{s} ({n} tools)" for s, n in sorted(counts.items())
+      )
+      return MCP_FILTERED_CATALOG.format(
+          catalog=f"Total: {len(self.mcp)} tools — {summary}"
+      )
     self.tools += MCP_TOOLS
     servers: dict[str, list[str]] = {}
     for name, (server, _) in self.mcp.items():
@@ -1221,18 +1873,87 @@ class Agent:
         )
     )
 
+  def search_mcp(
+      self,
+      query: str = "",
+      server: str = "",
+      offset: int = 0,
+      limit: int = 15,
+  ) -> str:
+    """Paginated keyword/server search over registered MCP tools."""
+    server_f = (server or "").strip().lower()
+    offset = max(0, int(offset or 0))
+    limit = max(1, min(40, int(limit or 15)))
+    words = [w for w in re.split(r"[^a-z0-9]+", (query or "").lower()) if w]
+    pool = [
+        item
+        for item in sorted(self.mcp.items(), key=lambda kv: kv[0])
+        if not server_f or item[1][0].name.lower() == server_f
+    ]
+    if words:
+      def score(item):
+        name, (_, t) = item
+        text = f"{name} {t.get('description') or ''}".lower()
+        return (
+            ((query or "").strip() == name) * 100
+            + sum(w in name.lower() for w in words) * 3
+            + sum(w in text for w in words)
+        )
+      matches = [
+          item
+          for item in sorted(pool, key=score, reverse=True)
+          if score(item) > 0
+      ]
+    else:
+      matches = pool
+    total = len(matches)
+    if total == 0:
+      servers = sorted({srv.name for srv, _ in self.mcp.values()})
+      return f"no tool matches query={query!r} server={server!r}; servers: {', '.join(servers)}"
+    page = matches[offset : offset + limit]
+    lines = [
+        f"Showing {offset + 1}-{offset + len(page)} of {total} matching MCP tool(s):"
+    ]
+    for name, (srv, t) in page:
+      desc = " ".join(str(t.get("description") or t["name"]).split())[:140]
+      lines.append(f"- {name} [{srv.name}]: {desc}")
+    if offset + len(page) < total:
+      lines.append(
+          f"(next_offset={offset + len(page)}; call mcp_search with offset={offset + len(page)} to see more)"
+      )
+    lines.append("Call mcp_describe with exact tool name(s) for JSON schemas.")
+    return "\n".join(lines)
+
+  def describe_mcp(self, names: Any) -> str:
+    """Returns descriptions and parameter schemas for exact MCP tool names."""
+    if isinstance(names, str):
+      req_names = [names]
+    elif isinstance(names, list):
+      req_names = [str(n) for n in names if n]
+    else:
+      return "error: names must be a list of tool name strings"
+    found: list[str] = []
+    missing: list[str] = []
+    for n in req_names[:12]:
+      if n not in self.mcp:
+        missing.append(n)
+        continue
+      _, t = self.mcp[n]
+      found.append(
+          f"{n}: {(t.get('description') or '')[:600]}\nparameters:"
+          f" {json.dumps(t.get('inputSchema') or {})}"
+      )
+    if not found:
+      return f"no matching MCP tool(s): {missing}; call mcp_search first"
+    while len(found) > 1 and len("\n\n".join(found)) > self.tool_result_chars:
+      found.pop()
+    out = "\n\n".join(found)
+    if missing:
+      out += f"\n\n(not found: {missing})"
+    return out
+
   def find_mcp(self, query: str) -> str:
-    """Finds MCP tools matching `query` and formats their schemas.
-
-    Returns as many matching tool schemas as fit within `TOOL_RESULT_CHARS`
-    (always at least one, without truncating any individual schema).
-
-    Args:
-      query: Tool name or search keywords.
-
-    Returns:
-      Formatted descriptions and JSON parameter schemas of matching tools.
-    """
+    """Finds MCP tools matching `query` and formats their schemas."""
     words = [w for w in re.split(r"[^a-z0-9]+", query.lower()) if w]
 
     def score(item):
@@ -1251,17 +1972,37 @@ class Agent:
     ]
     if not best:
       return (
-          f"no tool matches {query!r}; the names are listed in the system"
-          " prompt"
+          f"no tool matches {query!r}; use mcp_search to browse available tools"
       )
     found = [
         f"{name}: {(t.get('description') or '')[:400]}\nparameters:"
         f" {json.dumps(t.get('inputSchema') or {})}"
         for name, (_, t) in best
     ]
-    while len(found) > 1 and len("\n\n".join(found)) > TOOL_RESULT_CHARS:
+    while len(found) > 1 and len("\n\n".join(found)) > self.tool_result_chars:
       found.pop()
     return "\n\n".join(found)
+
+  async def format_tool_result(self, text: str, tool_name: str = "tool") -> str:
+    """Spills oversized tool outputs (> `tool_result_chars`) to `/tmp/` with preview."""
+    limit = self.tool_result_chars
+    if len(text) <= limit:
+      return text
+    self._spill_idx += 1
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", tool_name)[:24] or "tool"
+    spill_path = f"/tmp/ple_spill_{self._spill_idx}_{safe}.txt"
+    head = limit * 2 // 3
+    tail = limit - head
+    try:
+      await self.session.write_file(spill_path, text)
+      return (
+          f"{text[:head]}\n"
+          f"[... {len(text) - limit} characters spilled to {spill_path}"
+          f" ({len(text)} total chars) — inspect with bash (head/tail/rg/python3) ...]\n"
+          f"{text[-tail:]}"
+      )
+    except (taskbridge.TaskError, OSError, RuntimeError):
+      return clip(text, limit)
 
   async def complete(
       self,
@@ -1809,11 +2550,12 @@ class Agent:
     await self.session.usage(MODEL, prompt, completion, cached)
 
   async def run_tool(self, name: str, args: dict[str, Any]) -> str:
-    """Dispatches a tool call by `name` and returns its clipped text output.
+    """Dispatches a tool call by `name` and returns its clipped/spilled output.
 
     Args:
       name: Tool function name (`bash`, `read_file`, `write_file`, `edit_file`,
-        `mcp_find`, `mcp_call`, or a direct MCP tool name).
+        `mcp_search`, `mcp_describe`, `mcp_find`, `mcp_call`, or a direct MCP
+        tool name).
       args: Parsed tool arguments dictionary.
 
     Returns:
@@ -1825,10 +2567,21 @@ class Agent:
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
         args = json.loads(args) if isinstance(args, str) else args
         if name not in self.mcp:
-          return f"error: no tool named {name!r}; use mcp_find"
+          return f"error: no tool named {name!r}; use mcp_search/mcp_find"
       if name in self.mcp:
         server, t = self.mcp[name]
-        return clip(await server.call(t["name"], args))
+        return await self.format_tool_result(
+            await server.call(t["name"], args), name
+        )
+      if name == "mcp_search":
+        return self.search_mcp(
+            query=str(args.get("query", "")),
+            server=str(args.get("server", "")),
+            offset=int(args.get("offset", 0) or 0),
+            limit=int(args.get("limit", 15) or 15),
+        )
+      if name == "mcp_describe":
+        return self.describe_mcp(args.get("names"))
       if name == "mcp_find":
         return self.find_mcp(str(args.get("query", "")))
       handler = {
@@ -1838,7 +2591,7 @@ class Agent:
           "edit_file": self.edit_file,
       }.get(name)
       return (
-          clip(await handler(**args))
+          await self.format_tool_result(await handler(**args), name)
           if handler
           else f"error: there is no tool named {name}"
       )
@@ -1886,23 +2639,32 @@ class Agent:
     result = await self.session.exec(
         command, taskbridge.positive_int(timeout_sec, 120, cap)
     )
-    note = " (timed out)" if result.get("timed_out") else ""
-    return (
-        "exit code"
-        f" {result['exit_code']}{note}\n{result['output'] or '(no output)'}"
-    )
+    code = result.get("exit_code")
+    timed_out = bool(result.get("timed_out"))
+    note = " (timed out)" if timed_out else ""
+    out = result.get("output") or "(no output)"
+    self.last_exec_failed = bool(timed_out or (code is not None and code != 0))
+    if self.last_exec_failed:
+      self.last_exec_snippet = f"exit={code}{note} | {out.strip()[:240]}"
+    else:
+      self.last_exec_snippet = ""
+    return f"exit code {code}{note}\n{out}"
 
   async def read_file(self, path: str) -> str:
-    """Reads a UTF-8 text file from `path` in the task container.
+    """Reads a UTF-8 text file from `path`, guarding binary and CAD/BIM files.
 
     Args:
       path: File path inside the task container.
 
     Returns:
-      Decoded file contents, or a notice if the file is binary or empty.
+      Decoded file contents, or compact metadata + parser hint if binary/CAD.
     """
     data = await self.session.read_file(self.path(path))
-    if b"\0" in data[:8192]:
+    if self.enable_doc_tools:
+      hint = format_binary_hint(path, data, doc_tools_enabled=self.doc_tools_staged)
+      if hint is not None:
+        return hint
+    elif b"\0" in data[:8192]:
       return (
           f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
           " (python3, unzip -l, ...)"
@@ -1914,18 +2676,45 @@ class Agent:
   ) -> str:
     """Writes or appends `content` to `path` in the task container.
 
+    Runs `ast.parse` on full `.py` writes when `ENABLE_DOC_TOOLS=1` to catch
+    syntax errors and stray trailing heredoc markers before execution.
+
     Args:
       path: Destination file path inside the task container.
       content: Text content to write.
       append: Whether to append to the file instead of overwriting.
 
     Returns:
-      Confirmation string with the resulting file size in bytes.
+      Confirmation string with the resulting file size in bytes (and any
+      syntax-check warning for Python files).
     """
     size = await self.session.write_file(
         self.path(path), content, append=bool(append)
     )
-    return f"{path} now holds {size} bytes"
+    msg = f"{path} now holds {size} bytes"
+    if (
+        self.enable_doc_tools
+        and not append
+        and posixpath.splitext(path)[1].lower() == ".py"
+    ):
+      try:
+        ast.parse(content, filename=path)
+      except SyntaxError as exc:
+        last_line = ""
+        for ln in reversed(content.splitlines()):
+          if ln.strip():
+            last_line = ln.strip()
+            break
+        extra = (
+            f" (note: final line {last_line!r} looks like a stray heredoc terminator)"
+            if last_line in HEREDOC_MARKERS
+            else ""
+        )
+        msg += (
+            f"\n[SYNTAX ERROR — fix before running: line {exc.lineno}:"
+            f" {exc.msg}{extra}]"
+        )
+    return msg
 
   async def edit_file(
       self, path: str, old_text: str, new_text: str, replace_all: bool = False
