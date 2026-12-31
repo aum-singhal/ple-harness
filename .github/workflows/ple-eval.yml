@@ -136,7 +136,18 @@ jobs:
                   raise SystemExit(f"Unknown task ID(s) in tasks input: {unknown}")
               if not selected:
                   raise SystemExit("tasks input was non-empty but contained no valid task IDs")
-              batches = [{"batch_id": "custom", "tasks": ",".join(selected), "count": len(selected)}]
+              if len(selected) <= 4:
+                  batches = [{"batch_id": "custom", "tasks": ",".join(selected), "count": len(selected)}]
+              else:
+                  chunk_size = 4
+                  batches = [
+                      {
+                          "batch_id": f"custom-{i // chunk_size + 1}",
+                          "tasks": ",".join(selected[i : i + chunk_size]),
+                          "count": len(selected[i : i + chunk_size]),
+                      }
+                      for i in range(0, len(selected), chunk_size)
+                  ]
           else:
               # Distribute dev tasks evenly across 4 parallel batches (round-robin balances grading types).
               num_batches = 4
@@ -212,7 +223,7 @@ jobs:
           echo "Configured env keys (values hidden):"
           cut -d= -f1 "$ENV_FILE"
 
-      - name: Run eval/run.py for batch
+      - name: Run eval/run.py per task (with per-task Docker & cache cleanup)
         env:
           BATCH_TASKS: ${{ matrix.tasks }}
           TRIALS: ${{ inputs.trials }}
@@ -222,12 +233,28 @@ jobs:
           # When JUDGE_BASE_URL/JUDGE_API_KEY are unset, eval/run.py falls back to our NIM endpoint.
           rm -rf "$RUNNER_TEMP/run-out"
           mkdir -p "$RUNNER_TEMP/run-out"
-          uv run --directory /tmp/ple python eval/run.py "$GITHUB_WORKSPACE" \
-            --tasks "$BATCH_TASKS" \
-            --trials "$TRIALS" \
-            --out "$RUNNER_TEMP/run-out" \
-            --no-export \
-            --env-file "$RUNNER_TEMP/ple.env"
+          IFS=',' read -ra TASK_LIST <<< "$BATCH_TASKS"
+          FAILED=0
+          for TID in "${TASK_LIST[@]}"; do
+            [ -n "$TID" ] || continue
+            echo "=== Running task: $TID ==="
+            if ! uv run --directory /tmp/ple python eval/run.py "$GITHUB_WORKSPACE" \
+              --tasks "$TID" \
+              --trials "$TRIALS" \
+              --out "$RUNNER_TEMP/run-out/$TID" \
+              --no-export \
+              --env-file "$RUNNER_TEMP/ple.env"; then
+              echo "::warning::Task $TID exited non-zero; continuing remaining tasks in batch."
+              FAILED=1
+            fi
+            # Reclaim ~17 GB world image + HF task cache before the next task so runner disk never fills.
+            docker container prune -f >/dev/null 2>&1 || true
+            docker image prune -af >/dev/null 2>&1 || true
+            docker builder prune -af >/dev/null 2>&1 || true
+            rm -rf "$HOME/.cache/plebench/tasks"
+            df -h /
+          done
+          exit "$FAILED"
 
       - name: Upload batch run output
         if: always()
@@ -238,9 +265,9 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           path: |
-            ${{ runner.temp }}/run-out/artifacts/
-            ${{ runner.temp }}/run-out/export.json
-            ${{ runner.temp }}/run-out/results.json
+            ${{ runner.temp }}/run-out/*/artifacts/
+            ${{ runner.temp }}/run-out/*/export.json
+            ${{ runner.temp }}/run-out/*/results.json
 
       - name: Clean up runtime env file
         if: always()
@@ -283,10 +310,10 @@ jobs:
             echo "=== Merging $batch_dir ==="
             uv run --directory /tmp/ple python -m kit artifacts "$GITHUB_WORKSPACE" --from "$batch_dir"
             merged=$((merged + 1))
-          done < <(find "$RUNNER_TEMP/batches" -maxdepth 3 -type f -path '*/artifacts/manifest.json' | sort)
+          done < <(find "$RUNNER_TEMP/batches" -maxdepth 5 -type f -path '*/artifacts/manifest.json' | sort)
           if [ "$merged" -eq 0 ]; then
             echo "Downloaded contents under $RUNNER_TEMP/batches:"
-            find "$RUNNER_TEMP/batches" -maxdepth 3 | sort || true
+            find "$RUNNER_TEMP/batches" -maxdepth 5 | sort || true
             echo "::error::No batch artifacts found to merge."
             exit 1
           fi
