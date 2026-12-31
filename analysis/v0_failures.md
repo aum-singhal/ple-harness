@@ -1,66 +1,57 @@
-# Baseline `v0` Partial Failure Analysis (`n = 8 / 29`)
+# Baseline `v0` Failure Analysis (`24 / 24` Runnable Dev Tasks Measured)
 
-> **Status: PARTIAL BASELINE (`n = 8 / 29` completed tasks).**
-> Covers GitHub Actions `full-29` run **`52794269570`** (commit `722f1f2`, dataset revision `a10b6d1b56534e2b029615b9df903e13d0a20ad7`, model `openai-compatible/nvidia/nemotron-3-ultra-550b-a55b` on free NVIDIA NIM, `NIM_MAX_RPM=10`). Raw outputs from Batch 1 were downloaded to `/tmp/ple-v0/art/` (outside git).
+> **Coverage:** All **24 runnable dev tasks** are now measured across three completed GitHub Actions runs on `v0` (`52794269570` Batch 1: 8 tasks; `52904962410` recovery batches: 13 tasks; `52958255921` judge-retry batch: 3 tasks), using `openai-compatible/nvidia/nemotron-3-ultra-550b-a55b` on free NVIDIA NIM (`NIM_MAX_RPM=10`, `MAX_OUTPUT_TOKENS=32768`, `COMPACT_AT_TOKENS=150000`, dataset revision `a10b6d1b56534e2b029615b9df903e13d0a20ad7`). Raw run outputs live in `/tmp/ple-v0/` (outside git). The remaining **5** tasks are known broken upstream Docker builds (`#5` / `#14`) and are transparently separated below (`NA` in [experiments.csv](experiments.csv)).
 
-## 1. Run `52794269570` Job Diagnosis
+## 1. Overall Score & Cost Summary
 
-| Job | Status / Conclusion | Duration | Root Cause | Verdict |
+| Subset | Tasks | Mean Score | Projected H2 Cost | Notes |
 |---|---|---|---|---|
-| **Prepare Task Batches** | `success` | 5s | Split 29 dev tasks round-robin into 4 batches (`8, 7, 7, 7`). | Complete |
-| **Eval batch-1 (8 tasks)** | **`success`** | 302m (5h 02m) | All 8 tasks finished (`complete: true`, `unmeasured: []`); `ple-batch-batch-1` uploaded (1.16 MB). | **Complete** |
-| **Eval batch-2 (7 tasks)** | **`failure`** (Attempt 1) | 177m (2h 57m) | Died mid-step (`Run eval/run.py`: `conclusion: null`, `if: always()` upload/cleanup never ran, logs `HTTP 404 BlobNotFound`). Runner VM crashed (OOM/disk exhaustion) while building/running heavy ~17 GB world images, and contains 2 broken Solar tasks (`#5`/`#14`). | **CANCEL re-run** |
-| **Eval batch-3 (7 tasks)** | **`failure`** | 124m (2h 04m) | Same runner VM crash mid-step (`conclusion: null`, `if: always()` never ran, logs `BlobNotFound` -> empty mobile log archive). Contains 2 broken Solar tasks (`#5`/`#14`). | **Failed (VM crash)** |
-| **Eval batch-4 (7 tasks)** | **`cancelled`** | 335m (5h 35m) | Hit GitHub's **`timeout-minutes: 330`** hard limit before `upload-artifact` could run. Contains slow 144-tool MCP task `engineers-estimate-check` (`#7`/`#36`) + 1 broken Solar task (`#5`/`#14`). | **Timed out** |
-| **Merge & Validate Artifacts** | `success` | 8s | Merged Batch 1 (`8 / 29` usable) into `ple-merged-artifacts`. | Partial (`8/29`) |
+| **Runnable dev tasks (excluding `#5`/`#14`)** | **24 / 24** (`status=ok`) | **`0.141223`** | **`$53.9050` total** (`$2.2460` / task) | Exact logged scores & tokens in [experiments.csv](experiments.csv) |
+| **All 29 dev tasks (5 broken counted as `0.0`)** | **29 / 29** | **`0.116874`** | `$53.9050` measured (`NA` for 5 broken) | Broken Solar tasks: `solar-supplemental-review`, `solar-witness-test-package`, `pre-application-capacity-response`, `permission-to-operate-memo`, `backfeed-energization-reply` |
 
-## 2. Partial Score & Cost Summary (`n = 8 / 29`)
+- **Projected Gemini 4 Hydrogen pricing (Dec 2026):** `$1.50 / 1M` fresh input (`input - cached`), `$0.075 / 1M` cached input read, `$7.50 / 1M` output+reasoning. Actual NIM dev spend was **`$0.00`**. `reasoning_tokens` is `NA` because ATIF-v1.7 `final_metrics` does not separate reasoning tokens from `total_completion_tokens`.
+- **By Grader Type (24 runnable):** `rubric` (`n=9`) mean **`0.252624`** (graded by NIM fallback judge), `checks` (`n=12`) mean **`0.081895`**, `checks-judge` (`n=3`) mean **`0.044329`**.
+- **Top 5 Costliest Tasks (projected H2):** `heat-rejection-life-cycle-cost` (`$9.1203`, 5,777s), `lv-cable-sizing` (`$5.6115`, 2,928s), `data-center-site-model` (`$5.1464`, 1,967s), `data-hall-mep-routing` (`$5.0008`, 1,445s), `division-26-specifications` (`$3.6991`, 1,475s).
 
-- **Batch 1 Mean Score (`n = 8 / 29`):** **`0.159617`** (actual NIM spend: **`$0.00`**)
-- **Projected Gemini 4 Hydrogen Cost (`n = 8`):** **`$20.7410` total** (`$2.5926` / task) at `$1.50/1M` fresh input, `$0.075/1M` cached read, `$7.50/1M` output+reasoning (`reasoning_tokens = NA` in ATIF `final_metrics`).
-- **Prefix cache hit rate:** **76.6%–93.3%** across all 8 tasks.
+## 2. Discipline Breakdown
 
-| Task ID | Discipline | Grader | Score | Runtime | Input (Cache Hit) | Output | Est. H2 Cost | Failure Tags |
-|---|---|---|---|---|---|---|---|---|
-| `emergency-spillway-check` | Civil | `rubric` | **`0.594595`** | 401s | 913,918 (86.5%) | 17,463 | `$0.3754` | `b` |
-| `footing-settlement-verification` | Civil | `rubric` | **`0.290323`** | 349s | 1,744,848 (91.1%) | 28,795 | `$0.5678` | `b, h` |
-| `fire-solve-convergence` | Mechanical | `rubric` | **`0.201550`** | 314s | 1,335,228 (90.3%) | 28,537 | `$0.4989` | `b, h` |
-| `lv-cable-sizing` | Electrical | `checks-judge` | **`0.132987`** | 2,928s | 22,131,630 (92.1%) | 196,567 | `$5.6115` | `f, h, b` |
-| `division-26-specifications` | Electrical | `checks` | **`0.057480`** | 1,475s | 7,412,981 (80.7%) | 147,522 | `$3.6991` | `f, b, h` |
-| `data-hall-mep-routing` | Mechanical | `checks` | **`0.000000`** | 1,445s | 7,959,847 (76.6%) | 233,514 | `$5.0008` | `d, h` |
-| `foundation-strategy` | Civil | `checks-judge` | **`0.000000`** | 1,814s | 12,469,352 (93.3%) | 102,320 | `$2.8899` | `f, b, h` |
-| `seismic-diaphragm-shear` | Structural | `checks` | **`0.000000`** | 914s | 4,515,702 (87.0%) | 123,291 | `$2.0976` | `f, b, h` |
+| Discipline | Total Dev | Runnable | Broken (`#5`/`#14`) | Runnable Mean | All-Tasks Mean (broken = `0.0`) | Task Scores |
+|---|---|---|---|---|---|---|
+| **Civil** | 9 | 9 | 0 | **`0.206977`** | **`0.206977`** | `emergency-spillway-check` (0.595), `engineers-estimate-check` (0.304), `footing-settlement-verification` (0.290), `frame-extension-method` (0.282), `shoring-design-verification` (0.221), `fill-compaction-acceptance` (0.093), `landscape-sheet-revision` (0.078), `data-center-site-model` (0.000), `foundation-strategy` (0.000) |
+| **Mechanical** | 7 | 7 | 0 | **`0.151823`** | **`0.151823`** | `fire-test-validation-memo` (0.284), `heat-rejection-life-cycle-cost` (0.229), `les-mesh-resolution` (0.207), `fire-solve-convergence` (0.202), `cooling-water-flush-plan` (0.142), `data-hall-mep-routing` (0.000), `data-hall-mep-routing-offset` (0.000) |
+| **Electrical** | 9 | 4 | 5 | **`0.078051`** | **`0.034690`** | `lv-cable-sizing` (0.133), `data-hall-device-takeoff` (0.122), `division-26-specifications` (0.057), `mv-conveyance-study` (0.000), + 5 broken Solar tasks |
+| **Structural** | 4 | 4 | 0 | **`0.037897`** | **`0.037897`** | `roof-deck-design` (0.098), `wind-diaphragm-shear` (0.054), `eor-review-corrections` (0.000), `seismic-diaphragm-shear` (0.000) |
+| **Total** | **29** | **24** | **5** | **`0.141223`** | **`0.116874`** | **7** zero-score runnable tasks; **17** partial-credit tasks |
 
-### Discipline Breakdown (`n = 8 / 29` Evaluated)
+## 3. Failure-Mode Taxonomy Across All 29 Tasks
 
-| Discipline | Total Dev Tasks | Evaluated in `v0` | Evaluated Mean | Tasks |
-|---|---|---|---|---|
-| **Civil** | 9 | **3** | **`0.294973`** | `emergency-spillway-check` (0.595), `footing-settlement-verification` (0.290), `foundation-strategy` (0.000) |
-| **Mechanical** | 7 | **2** | **`0.100775`** | `fire-solve-convergence` (0.202), `data-hall-mep-routing` (0.000) |
-| **Electrical** | 9 | **2** | **`0.095233`** | `lv-cable-sizing` (0.133), `division-26-specifications` (0.057) |
-| **Structural** | 4 | **1** | **`0.000000`** | `seismic-diaphragm-shear` (0.000) |
-| **All** | **29** | **8** | **`0.159617`** | Remaining 21 tasks: 5 broken (`#5`/`#14`), 16 runnable |
+| Code | Failure Mode | Tasks Hit | Concrete `v0` Evidence |
+|---|---|---|---|
+| **(a)** | Upstream Docker/image build failure | **5 / 29** | The 5 `nextcloud_browser` / OpenProject Solar tasks fail image build (`#14` Collabora `301→500`) and service startup (`#5` PG13/17). All 24 other images built & ran cleanly (including `#36` tasks `engineers-estimate-check` and `footing-settlement-verification` on `ubuntu-latest` x86_64). |
+| **(b)** | Missed file / drawing sheet or binary `read_file` | **21 / 24** runnable | **21 / 24** tasks ran clipped `find ... \| head` commands (`clip=1–2`) OR called `read_file` directly on binary `.pdf`/`.docx` files (**9 / 24** tasks: e.g., `eor-review-corrections` ×6, `seismic-diaphragm-shear` ×5, `fire-solve-convergence` ×3), receiving raw `PK\x03\x04` / `%PDF-1.4` bytes. |
+| **(c)** | PDF / small-font table misread | **Not isolated** | `nemotron-3-ultra-550b-a55b` is text-only (no native vision); `read_file` failed on PDFs before scripts switched to `pdfplumber`/`pymupdf`. |
+| **(d)** | Wrong code clause / spec priority / hard-gate violation | **5+ / 24** runnable | **7** runnable tasks scored `0.000`: `data-center-site-model` (zero open upstream bugs — failed hard site/cost/noise gates), `mv-conveyance-study` (`0.000`), `foundation-strategy` (`0.000`), plus upstream-disputed tasks `data-hall-mep-routing` (`#10`/`#59`), `data-hall-mep-routing-offset` (`#10`/`#59`), `eor-review-corrections` (`#6`/`#53`), `seismic-diaphragm-shear` (`#18`/`#29`/`#49`/`#51`). |
+| **(e)** | Unit conversion error | **Not isolated** | Requires line-by-line audit of `mv-conveyance-study` and `data-hall-device-takeoff` against project drawings in `v1`. |
+| **(f)** | Deliverable format / spreadsheet formula error | **8 / 9** `.xlsx` tasks | **8 of 9** tasks producing `.xlsx` deliverables had **0 formula cells**: `foundation-strategy`, `division-26-specifications`, `seismic-diaphragm-shear`, `lv-cable-sizing`, `roof-deck-design`, `wind-diaphragm-shear`, `eor-review-corrections`, `heat-rejection-life-cycle-cost` (3 workbooks, all 0 formulas). Only `mv-conveyance-study` (`conveyance_study.xlsx:383`) wrote live formulas. |
+| **(g)** | Premature `done` / false-confidence verification | **7 / 24** (`0.000` tasks) | In **all 7** `0.000` runnable tasks, the agent's own final summary claimed success (`All deliverables are complete and all gates pass`, `Validation passed!`, `All validation checks passed!`) despite failing the real task constraints. |
+| **(h)** | Context bloat / `<stdin>` heredoc & offline-env thrashing | **20 / 24** runnable | **9 / 24** tasks hit offline/missing-pkg errors (`apt-get` / `pip SSLError` / missing `pandas` / `pytesseract`); **10 / 24** hit `<stdin>` heredoc syntax/runtime crashes (`heat-rejection-life-cycle-cost` ×8, `cooling-water-flush-plan` ×5, `seismic-diaphragm-shear` ×5, `mv-conveyance-study` ×5); **6** tasks exceeded 100 steps (`data-hall-mep-routing-offset` 214 steps, `lv-cable-sizing` 182, `heat-rejection-life-cycle-cost` 145, `foundation-strategy` 130, `frame-extension-method` 113). |
+| **(i)** | HTTP 400 / 429 / stream drop / MCP overflow | **0 / 24** harness calls | Zero harness HTTP `400`/`429`/stream-drop failures across all 24 runs (`RPMPacer` + `Retry-After` held). Even the **144-tool MCP** task `engineers-estimate-check` (`#7`) succeeded cleanly via `mcp_find` / `mcp_call` (`0.304348`, 30 steps, 0 errors!). *(A transient verifier-container DNS blip hit 3 `custom-3` judge calls in `52904962410`, resolved cleanly on retry in `52958255921`.)* |
 
-## 3. Observed Failure Modes & Harness Bugs to Fix in Phase 3
+## 4. `v1` Engineering Reasoning Case Study Pick
 
-1. **Spreadsheet formula failure `(f)` — 4 / 4 workbook tasks had 0 formulas:**
-   - `foundation-strategy` (`foundation_schedule.xlsx:0`, `constraint_register.xlsx:0`), `division-26-specifications` (`design_basis.xlsx:0`), `seismic-diaphragm-shear` (`seismic_calculations.xlsx:0`, `constraint_register.xlsx:0`), and `lv-cable-sizing` (`calc_book.xlsx:0`, `constraint_register.xlsx:0`) all wrote hardcoded static values with zero `=...` formulas.
-2. **Clipped file discovery & binary `read_file` `(b)` — 7 / 8 tasks:**
-   - `7 / 8` tasks ran clipped `find ... | head` commands, missing files/revisions.
-   - `4 / 8` tasks (`foundation-strategy`, `fire-solve-convergence` ×3, `division-26-specifications`, `seismic-diaphragm-shear` ×5) called `read_file` on binary `.pdf`/`.docx` files, receiving raw `PK\x03\x04` / `%PDF-1.4` bytes.
-3. **Offline/package thrashing & giant `<stdin>` heredoc bloat `(h)` — 7 / 8 tasks:**
-   - `data-hall-mep-routing` hit 14 non-zero exits including missing packages and offline `pip` SSL retries; `division-26-specifications` hit a `SyntaxError` in a 1,023-line `<stdin>` heredoc (step 75); `lv-cable-sizing` burned **182 steps / 22.13M input tokens** (`$5.61` proj.); `foundation-strategy` burned **130 steps / 12.47M input tokens**.
-4. **False-confidence `done` `(d)` / `(g)`:**
-   - `data-hall-mep-routing` (`0.000`, also affected by upstream clash/connectivity issue `#10`/`#59`) and `foundation-strategy` (`0.000`) both reported all gates passing in `final_message.md` while failing hard checks.
-5. **Runner VM crash / timeout `(a)` / `(h)` on 7–8 task batches:**
-   - Batches 2 & 3 crashed the `ubuntu-latest` runner VM (disk/OOM from building multiple ~17 GB world images in one job), and Batch 4 timed out at 330m. Recovery batches should be capped at **≤ 5–6 tasks** per job.
+**Selected task:** **`data-center-site-model`** (Civil engineering, `checks`-only, **zero open upstream issues**).
+- `v0` scored **`0.000000`** in 34 steps (`$5.1464` proj. H2 cost, 1,967s), outputting an 11.3 KB `model.ifc` and claiming `Submission ready` despite failing hard numeric/spatial gates.
+- Purely deterministic programmatic checks, multi-constraint optimization (setbacks, wetlands, noise dB, generator separation, fire access, Phase 1 & total cost caps, stormwater, IFC4), ideal for `v0 → v1` trajectory comparison.
 
-*(Note: `footing-settlement-verification`, `fire-solve-convergence`, and `emergency-spillway-check` were `rubric` tasks graded by the NIM fallback judge (`nvidia/nemotron-3-ultra-550b-a55b`); Stage 2 uses `claude-opus-5-5`.)*
+## 5. Top 4 Discipline-Agnostic Phase 3 Harness Changes (Grounded in `v0`)
 
-## 4. Recovery Plan for the 21 Missing Tasks
-
-- **5 Known Broken Upstream Images (skip until fixed):** `solar-supplemental-review`, `pre-application-capacity-response`, `solar-witness-test-package`, `permission-to-operate-memo`, `backfeed-energization-reply` (issues `#5` PostgreSQL 13/17 + `#14` Collabora `301→500`).
-- **16 Runnable Missing Tasks** (split into smaller ≤ 6-task batches so GitHub-hosted runners do not OOM/disk-crash or hit 330m):
-  - **Batch R1 (6 tasks):** `fire-test-validation-memo,landscape-sheet-revision,les-mesh-resolution,heat-rejection-life-cycle-cost,roof-deck-design,data-hall-mep-routing-offset`
-  - **Batch R2 (5 tasks):** `data-center-site-model,mv-conveyance-study,cooling-water-flush-plan,fill-compaction-acceptance,eor-review-corrections`
-  - **Batch R3 (5 tasks, includes slow 144-tool MCP `#7` / `#36` task `engineers-estimate-check`):** `engineers-estimate-check,frame-extension-method,data-hall-device-takeoff,wind-diaphragm-shear,shoring-design-verification`
+1. **Binary-safe `read_file` + upfront offline Python environment probe** *(fixes `(b)` & `(h)` — eliminates 9 tasks' raw binary dumps and 9 tasks' offline `pip`/`apt-get`/missing-package errors)*:
+   - When `read_file` targets `.pdf`, `.docx`, `.xlsx`, `.dxf`, `.ifc`, or `.zip`, return a compact structured preview/metadata summary (instead of raw `PK\x03\x04` / `%PDF-1.4` bytes) and remind the agent which parser to use.
+   - Probe installed Python packages once at session start and state explicitly that the task container has **no internet** (never run `pip install` or `apt-get`).
+2. **Full unclipped workspace manifest at turn 0** *(fixes `(b)` — hit 21 / 24 tasks)*:
+   - Inject the complete recursive project file listing (grouped by directory with file sizes and `SUPERSEDED`/`archive`/`preliminary` flags) into the initial context so the agent never runs clipped `find | head` commands or misses governing revisions.
+3. **Script-first `.py` syntax guard + live Excel formula policy** *(fixes `(f)` & `(h)` — targets 8/9 zero-formula workbooks and 10 tasks' `<stdin>` crashes)*:
+   - Validate `.py` files with `ast.parse` inside `write_file` (stripping/catching stray heredoc terminators) and steer the agent to write modular `.py` files instead of giant `<stdin>` heredocs (`heat-rejection-life-cycle-cost` had 8 `<stdin>` crashes / 5,777s / `$9.12`).
+   - Require live Excel formulas (`=...`) for all calculated `.xlsx` cells plus an automated formula/error check (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`).
+4. **Independent hard-gate verification & fix pass before `done`** *(fixes `(g)` & `(d)` — targets all 7 `0.000` false-confidence finishes)*:
+   - Block premature `done` when the last `exec` failed or any deliverable requirement / numeric constraint / file-format check is unverified; run a fresh-context verification check against `task.md` requirements before emitting `final_message`.
